@@ -1,0 +1,11 @@
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -55,7 +55,7 @@
+             except ReferenceError:_FORK_SAVE_HEADERS.pop(key,None)
+         sc = bpy.context.scene
+         if sc is not None:
+-            sc.frame_set(sc.frame_current)
++            sc.frame_set(sc.frame_current,subframe=sc.frame_subframe)
+         wm = bpy.context.window_manager
+         for win in wm.windows:
+             with bpy.context.temp_override(window=win):

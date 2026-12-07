@@ -1,0 +1,59 @@
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -7,6 +7,7 @@
+ # FORK: marker for CI smoke test - the fork SAVE button patch is applied.
+ FORK_TOPBAR_SAVE = True
+ from bpy.types import Header, Menu, Operator, Panel
++from bpy.app.handlers import persistent
+ 
+ from bpy.app.translations import (
+     pgettext_iface as iface_,
+@@ -22,6 +23,18 @@
+ _FORK_SAVE_HEADERS = {}
+ 
+ 
++@persistent
++def _fork_clear_save_headers(dummy):
++    global _FORK_SAVE_STATE
++    _FORK_SAVE_HEADERS.clear()
++    _FORK_SAVE_STATE = 'IDLE'
++
++
++# File replacement destroys global header areas. Never retain their RNA handles.
++for _handlers in (bpy.app.handlers.load_pre,bpy.app.handlers.load_factory_startup_post):
++    if _fork_clear_save_headers not in _handlers:_handlers.append(_fork_clear_save_headers)
++
++
+ def _fork_save_reset():
+     global _FORK_SAVE_STATE
+     if _FORK_SAVE_STATE == 'SAVED':
+@@ -34,7 +47,10 @@
+     # Tagging alone misses global headers. Emit the scene notifier before
+     # the redraw and use one draw, not the benchmark operator's default ten.
+     try:
++        live_windows={win.as_pointer() for win in bpy.context.window_manager.windows}
+         for key, area in list(_FORK_SAVE_HEADERS.items()):
++            if key not in live_windows:
++                _FORK_SAVE_HEADERS.pop(key,None);continue
+             try:area.tag_redraw()
+             except ReferenceError:_FORK_SAVE_HEADERS.pop(key,None)
+         sc = bpy.context.scene
+@@ -66,6 +82,9 @@
+ 
+     def execute(self, context):
+         global _FORK_SAVE_STATE
++        if not bpy.data.filepath:
++            bpy.ops.wm.save_as_mainfile('INVOKE_DEFAULT')
++            return {'FINISHED'}
+         _FORK_SAVE_STATE = 'SAVING'
+         _fork_force_redraw()
+         try:
+@@ -116,7 +135,7 @@
+             layout.operator("screen.back_to_previous", icon='SCREEN_BACK', text="Back to Previous")
+ 
+     def draw_right(self, context):
+-        _FORK_SAVE_HEADERS[context.area.as_pointer()] = context.area
++        _FORK_SAVE_HEADERS[context.window.as_pointer()] = context.area
+         layout = self.layout
+ 
+         # FORK: wireframe top strip controls (brief 3). SAVE keeps its own row so

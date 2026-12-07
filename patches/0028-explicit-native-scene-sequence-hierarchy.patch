@@ -1,0 +1,167 @@
+diff --git a/scripts/startup/fork_hierarchy.py b/scripts/startup/fork_hierarchy.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_hierarchy.py
+@@ -0,0 +1,162 @@
++"""Native collection organization with explicit roles and sequence overview.
++No character/face/audio role is guessed from a filename.
++"""
++import bpy
++from bpy.types import Operator,Panel,Menu
++from bpy.props import StringProperty,EnumProperty
++
++ROLES=('Characters','Armatures','Body Meshes','Facial Meshes','Cameras','Objects','Lights','Environments','Animation Objects')
++
++def _assign(context,role):
++    if role not in ROLES:raise ValueError('Unknown scene role')
++    selected=list(context.selected_objects)
++    if context.area and context.area.type=='OUTLINER':
++        region=next((r for r in context.area.regions if r.type=='WINDOW'),None)
++        if region is None:raise ValueError('Outliner selection is unavailable')
++        with context.temp_override(region=region):
++            ids=list(context.selected_ids)
++        selected=[item for item in ids if isinstance(item,bpy.types.Object) and item.name in context.scene.objects]
++    if not selected:raise ValueError('Select scene objects to group first')
++    for ob in selected:
++        if ob.library:raise ValueError('Linked objects are read-only; no objects were changed')
++    # Link to an explicit native role collection, do not remove original links.
++    existing=next((c for c in context.scene.collection.children if c.get('fork_scene_role')==role),None)
++    col=existing or bpy.data.collections.new(role)
++    if existing is None:
++        col['fork_scene_role']=role;context.scene.collection.children.link(col)
++    for ob in selected:
++        if ob.name not in col.objects:col.objects.link(ob)
++        ob['fork_scene_role']=role
++    return col
++
++def _visible_objects(context,query,role):
++    return sorted([o for o in context.scene.objects if query.casefold() in o.name.casefold() and (role=='ALL' or o.get('fork_scene_role')==role)],key=lambda o:o.name.casefold())
++
++class FORK_OT_scene_role(Operator):
++    bl_idname='fork.scene_role';bl_label='Group Selected by Scene Role';bl_options={'REGISTER','UNDO'}
++    bl_description='Add selected objects to a native role collection. Keep original collection links and object identity'
++    role:EnumProperty(items=[(r,r,'Explicit scene role') for r in ROLES])
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=400)
++    def draw(self,context):
++        self.layout.prop(self,'role')
++        self.layout.label(text='Keeps original collections and scene objects.')
++    def execute(self,context):
++        try:_assign(context,self.role)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_hierarchy_select(Operator):
++    bl_idname='fork.hierarchy_select';bl_label='Select Scene Object'
++    name:StringProperty()
++    def execute(self,context):
++        if context.object and context.object.mode!='OBJECT':self.report({'ERROR'},'Return to Object Mode first');return {'CANCELLED'}
++        ob=context.scene.objects.get(self.name)
++        if not ob or ob.name not in context.view_layer.objects:self.report({'ERROR'},'Object not in current view layer');return {'CANCELLED'}
++        if ob.hide_select or ob.hide_get():self.report({'ERROR'},'Object is hidden or selection-locked. Use its hierarchy toggles first');return {'CANCELLED'}
++        for old in context.selected_objects:old.select_set(False)
++        ob.select_set(True);context.view_layer.objects.active=ob
++        return {'FINISHED'}
++
++class FORK_PT_scene_hierarchy(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Scene';bl_label='Scene Hierarchy'
++    def draw(self,context):
++        col=self.layout;sc=context.scene
++        col.prop(sc,'fork_hierarchy_search',text='',icon='VIEWZOOM')
++        col.prop(sc,'fork_hierarchy_role',text='Role')
++        col.operator('fork.scene_role',icon='OUTLINER_COLLECTION')
++        objects=_visible_objects(context,sc.fork_hierarchy_search,sc.fork_hierarchy_role)
++        for ob in objects[:35]:
++            row=col.row(align=True)
++            op=row.operator('fork.hierarchy_select',text=ob.name);op.name=ob.name
++            row.prop(ob,'hide_viewport',text='',icon='HIDE_ON' if ob.hide_viewport else 'HIDE_OFF')
++            row.prop(ob,'hide_select',text='',icon='RESTRICT_SELECT_ON' if ob.hide_select else 'RESTRICT_SELECT_OFF')
++        if not objects:col.label(text='No matching scene objects')
++        if len(objects)>35:col.label(text='First 35. Narrow the search.')
++        col.label(text='Roles are explicit, never inferred.')
++        col.label(text='Rename/reparent in the Outliner.')
++
++class FORK_OT_sequence_item(Operator):
++    bl_idname='fork.sequence_item';bl_label='Select Timeline Element'
++    kind:EnumProperty(items=[('SHOT','Shot','Camera marker'),('STRIP','Strip','Native sequence strip'),('EVENT','Event','Non-shot timeline marker')])
++    name:StringProperty()
++    def execute(self,context):
++        sc=context.scene
++        if self.kind in {'SHOT','EVENT'}:
++            m=sc.timeline_markers.get(self.name)
++            if not m:self.report({'ERROR'},'Marker no longer exists');return {'CANCELLED'}
++            for x in sc.timeline_markers:x.select=x==m
++            sc.frame_set(m.frame)
++        else:
++            ed=sc.sequence_editor;strip=ed.sequences_all.get(self.name) if ed else None
++            if not strip:self.report({'ERROR'},'Strip no longer exists');return {'CANCELLED'}
++            for x in ed.sequences_all:x.select=x==strip
++            ed.active_strip=strip;sc.frame_set(strip.frame_final_start)
++        return {'FINISHED'}
++
++class FORK_OT_audio_role(Operator):
++    bl_idname='fork.audio_role';bl_label='Classify Selected Audio';bl_options={'REGISTER','UNDO'}
++    role:EnumProperty(items=[(x,x,'Explicit audio role') for x in ('Dialogue','Music','Sound Effects')])
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self)
++    def execute(self,context):
++        ed=context.scene.sequence_editor
++        selected=[s for s in ed.sequences_all if s.select and s.type=='SOUND'] if ed else []
++        if not selected:self.report({'ERROR'},'Select sound strips first');return {'CANCELLED'}
++        for strip in selected:strip['fork_audio_role']=self.role
++        return {'FINISHED'}
++
++class FORK_PT_sequence_hierarchy(Panel):
++    bl_space_type='SEQUENCE_EDITOR';bl_region_type='UI';bl_category='Scene';bl_label='Sequence Hierarchy'
++    def draw(self,context):
++        sc=context.scene;col=self.layout
++        col.prop(sc,'fork_sequence_search',text='',icon='VIEWZOOM')
++        query=sc.fork_sequence_search.casefold()
++        col.operator('fork.audio_role',icon='SOUND')
++        for title,shot in (('Shots',True),('Events / markers',False)):
++            box=col.box();box.label(text=title)
++            for m in sorted(sc.timeline_markers,key=lambda m:m.frame):
++                if bool(m.get('fork_shot',False))!=shot or query not in m.name.casefold():continue
++                op=box.operator('fork.sequence_item',text=str(m.frame)+' '+m.name,icon='CAMERA_DATA' if shot else 'MARKER');op.name=m.name;op.kind='SHOT' if shot else 'EVENT'
++        ed=sc.sequence_editor
++        if ed:
++            for title in ('Dialogue','Music','Sound Effects','Unclassified Audio','Sequences / other strips'):
++                box=col.box();box.label(text=title)
++                strips=[]
++                for strip in ed.sequences_all:
++                    group=strip.get('fork_audio_role','Unclassified Audio') if strip.type=='SOUND' else 'Sequences / other strips'
++                    if group==title and query in strip.name.casefold():strips.append(strip)
++                for strip in sorted(strips,key=lambda s:(s.channel,s.frame_final_start)):
++                    row=box.row(align=True)
++                    op=row.operator('fork.sequence_item',text=strip.name);op.name=strip.name;op.kind='STRIP'
++                    row.prop(strip,'mute',text='');row.prop(strip,'lock',text='')
++        col.label(text='Native items, no copied objects.')
++        col.label(text='Events are markers, not triggers.')
++
++class FORK_MT_outliner_roles(Menu):
++    bl_label='Scene Roles'
++    def draw(self,context):
++        self.layout.operator_context='EXEC_DEFAULT'
++        self.layout.label(text='Link selected objects to a role collection.')
++        for role in ROLES:
++            op=self.layout.operator('fork.scene_role',text=role);op.role=role
++        self.layout.separator()
++        self.layout.label(text='Original collection links stay intact.')
++        self.layout.label(text='Search/rename/hide use native Outliner controls.')
++
++def _outliner_header(self,context):
++    if context.workspace.name.startswith(('Animation','Cinematics')):
++        self.layout.menu('FORK_MT_outliner_roles',text='',icon='OUTLINER_COLLECTION')
++
++def _install_outliner():
++    if not hasattr(bpy.types,'OUTLINER_HT_header'):return .1
++    bpy.types.OUTLINER_HT_header.prepend(_outliner_header);return None
++
++classes=(FORK_OT_scene_role,FORK_OT_hierarchy_select,FORK_PT_scene_hierarchy,FORK_OT_sequence_item,FORK_OT_audio_role,FORK_PT_sequence_hierarchy,FORK_MT_outliner_roles)
++def register():
++    if getattr(bpy,'_fork_hierarchy_registered',False):return
++    bpy.types.Scene.fork_hierarchy_search=StringProperty(options={'TEXTEDIT_UPDATE'})
++    bpy.types.Scene.fork_sequence_search=StringProperty(options={'TEXTEDIT_UPDATE'})
++    bpy.types.Scene.fork_hierarchy_role=EnumProperty(items=[('ALL','All roles','All scene objects')]+[(r,r,'Explicit scene role') for r in ROLES])
++    for cls in classes:bpy.utils.register_class(cls)
++    bpy.app.timers.register(_install_outliner,first_interval=.1)
++    bpy._fork_hierarchy_registered=True
++register()

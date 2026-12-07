@@ -1,0 +1,142 @@
+name: Verify Windows runtime and installer comparison
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-verify:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: blender-fork-windows-portable
+        path: downloaded-runtime
+        run-id: '42984441045'
+        github-token: ${{ github.token }}
+    - name: Extract full runtime already compiled at ac63af0
+      shell: pwsh
+      run: Expand-Archive -Path "downloaded-runtime/blender-fork-windows-portable.zip" -DestinationPath "${{ github.workspace }}/install"
+    - name: Runtime capability tests
+      id: full_runtime
+      continue-on-error: true
+      run: '& "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_runtime.py"
+
+        if ($LASTEXITCODE -ne 0) { throw "Runtime capability test failed" }
+
+        & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_shots.py"
+
+        if ($LASTEXITCODE -ne 0) { throw "Shot data test failed" }
+
+        & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_thumbnails.py"
+
+        if ($LASTEXITCODE -ne 0) { throw "Thumbnail/dissolve test failed" }
+
+        '
+    - name: Build Inno Setup installer
+      shell: pwsh
+      run: "$iscc = \"C:/Program Files (x86)/Inno Setup 6/ISCC.exe\"\nif (!(Test-Path $iscc)) {\n  choco install innosetup --yes --no-progress\n  if ($LASTEXITCODE -ne 0) { throw \"\
+        Inno Setup install failed\" }\n}\nNew-Item -ItemType Directory -Force \"${{ github.workspace }}/installer-output\" | Out-Null\n& $iscc \"/DSourceRoot=${{ github.workspace }}/install\"\
+        \ \"/DOutputRoot=${{ github.workspace }}/installer-output\" \"${{ github.workspace }}/installer/blender-fork.iss\"\nif ($LASTEXITCODE -ne 0) { throw \"Installer compilation failed\"\
+        \ }\n"
+    - name: Fresh install, paths with spaces, save-reopen and uninstall test
+      id: installer_test
+      continue-on-error: true
+      shell: pwsh
+      run: '$setup = Get-ChildItem "${{ github.workspace }}/installer-output/*.exe" | Select-Object -First 1
+
+        $dest = Join-Path $env:RUNNER_TEMP "Blender test path with spaces"
+
+        $p = Start-Process $setup.FullName -ArgumentList @(''/VERYSILENT'', ''/SUPPRESSMSGBOXES'', ''/NORESTART'', "/DIR=`"$dest`"", "/LOG=`"${{ github.workspace }}/installer-output/install.log`"")
+        -Wait -PassThru
+
+        if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
+
+        & "$dest/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_runtime.py"
+
+        $runtimeExit = $LASTEXITCODE
+
+        $size = (Get-ChildItem $dest -File -Recurse | Measure-Object Length -Sum).Sum
+
+        $report = @{installer_bytes=$setup.Length; installed_bytes=$size; source_commit=''${{ github.sha }}''; hardware=''GitHub Windows runner, not physical Win10''; runtime_exit=$runtimeExit}
+
+        $p = Start-Process "$dest/unins000.exe" -ArgumentList @(''/VERYSILENT'', ''/SUPPRESSMSGBOXES'', ''/NORESTART'') -Wait -PassThru
+
+        if ($p.ExitCode -ne 0) { throw "Uninstaller exit $($p.ExitCode)" }
+
+        if (Test-Path "$dest/blender.exe") { throw "blender.exe remains after uninstall" }
+
+        $report | ConvertTo-Json | Set-Content "${{ github.workspace }}/installer-output/size-and-test-report.json"
+
+        if ($runtimeExit -ne 0) { throw "Installed render/runtime test failed; install and uninstall result retained" }
+
+        '
+    - name: NSIS size and install/uninstall comparison
+      id: nsis_test
+      continue-on-error: true
+      shell: pwsh
+      run: 'choco install nsis --yes --no-progress
+
+        if ($LASTEXITCODE -ne 0) { throw "NSIS install failed" }
+
+        $compiler = "C:/Program Files (x86)/NSIS/makensis.exe"
+
+        python "${{ github.workspace }}/tools/nsis_manifest.py" --source-root "${{ github.workspace }}/install" --output "${{ github.workspace }}/installer-output/nsis-uninstall.nsh"
+
+        if ($LASTEXITCODE -ne 0) { throw "NSIS manifest failed" }
+
+        $sourceRoot = (Resolve-Path "${{ github.workspace }}/install").Path
+
+        $outputRoot = (Resolve-Path "${{ github.workspace }}/installer-output").Path
+
+        $manifestPath = (Resolve-Path "${{ github.workspace }}/installer-output/nsis-uninstall.nsh").Path
+
+        & $compiler "/DSourceRoot=$sourceRoot" "/DOutputRoot=$outputRoot" "/DManifestPath=$manifestPath" "${{ github.workspace }}/installer/blender-fork.nsi"
+
+        if ($LASTEXITCODE -ne 0) { throw "NSIS compilation failed" }
+
+        $setup = Get-Item "${{ github.workspace }}/installer-output/blender-animation-cinematics-4.2.23-nsis-setup.exe"
+
+        $dest = Join-Path $env:RUNNER_TEMP "Blender NSIS test with spaces"
+
+        # NSIS requires /D last and without quotes, including paths with spaces.
+
+        $p = Start-Process $setup.FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
+
+        if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/blender.exe")) { throw "NSIS install failed" }
+
+        & "$dest/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_runtime.py"
+
+        $runtimeExit = $LASTEXITCODE
+
+        $size = (Get-ChildItem $dest -File -Recurse | Measure-Object Length -Sum).Sum
+
+        # Verify an unrelated user-created file survives uninstall.
+
+        Set-Content "$dest/keep-user-file.txt" "user data preservation probe"
+
+        $p = Start-Process "$dest/uninstall.exe" -ArgumentList "/S _?=$dest" -Wait -PassThru
+
+        if ($p.ExitCode -ne 0 -or (Test-Path "$dest/blender.exe")) { throw "NSIS uninstall failed" }
+
+        if (!(Test-Path "$dest/keep-user-file.txt")) { throw "NSIS deleted unrelated file" }
+
+        $report = @{installer_bytes=$setup.Length; installed_bytes=$size; source_commit=''${{ github.sha }}''; hardware=''GitHub Windows runner, not physical Win10''; runtime_exit=$runtimeExit;
+        unrelated_file_preserved=$true; cli_reference=''https://nsis.sourceforge.io/Docs/Chapter3.html''}
+
+        $report | ConvertTo-Json | Set-Content "${{ github.workspace }}/installer-output/nsis-size-and-test-report.json"
+
+        if ($runtimeExit -ne 0) { throw "NSIS installed runtime test failed; size/uninstall evidence retained" }
+
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: blender-fork-windows-installer-test
+        path: ${{ github.workspace }}/installer-output/
+        retention-days: 3
+    - name: Require runtime and installer tests
+      if: steps.full_runtime.outcome != 'success' || steps.installer_test.outcome != 'success' || steps.nsis_test.outcome != 'success'
+      run: throw "Full acceptance smoke failed; inspect test logs and size report. Do not treat this artifact as ready."

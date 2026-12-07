@@ -1,0 +1,14 @@
+--- a/scripts/presets/keyconfig/keymap_data/blender_default.py
++++ b/scripts/presets/keyconfig/keymap_data/blender_default.py
+@@ -805,9 +805,11 @@
+         # Asset Catalog undo is only available in the asset browser, and should take priority over `ed.undo`.
+         ("asset.catalog_undo", {"type": 'Z', "value": 'PRESS', "ctrl": True, "repeat": True}, None),
+         ("asset.catalog_redo", {"type": 'Z', "value": 'PRESS', "ctrl": True, "shift": True, "repeat": True}, None),
++        ("asset.catalog_redo", {"type": 'Y', "value": 'PRESS', "ctrl": True, "repeat": True}, None),
+         # Undo
+         ("ed.undo", {"type": 'Z', "value": 'PRESS', "ctrl": True, "repeat": True}, None),
+         ("ed.redo", {"type": 'Z', "value": 'PRESS', "shift": True, "ctrl": True, "repeat": True}, None),
++        ("ed.redo", {"type": 'Y', "value": 'PRESS', "ctrl": True, "repeat": True}, None),
+         # Render
+         ("render.render", {"type": 'F12', "value": 'PRESS'},
+          {"properties": [("use_viewport", True)]}),

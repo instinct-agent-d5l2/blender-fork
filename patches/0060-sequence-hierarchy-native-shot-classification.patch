@@ -1,0 +1,11 @@
+--- a/scripts/startup/fork_hierarchy.py
++++ b/scripts/startup/fork_hierarchy.py
+@@ -114,7 +114,7 @@
+         for title,shot in (('Shots',True),('Events / markers',False)):
+             box=col.box();box.label(text=title)
+             for m in sorted(sc.timeline_markers,key=lambda m:m.frame):
+-                if bool(m.get('fork_shot',False))!=shot or query not in m.name.casefold():continue
++                if bool(m.camera or m.get('fork_shot',False))!=shot or query not in m.name.casefold():continue
+                 op=box.operator('fork.sequence_item',text=str(m.frame)+' '+m.name,icon='CAMERA_DATA' if shot else 'MARKER');op.name=m.name;op.kind='SHOT' if shot else 'EVENT'
+         ed=sc.sequence_editor
+         if ed:

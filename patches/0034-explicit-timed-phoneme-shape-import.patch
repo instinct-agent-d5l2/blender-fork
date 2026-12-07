@@ -1,0 +1,80 @@
+diff --git a/scripts/startup/fork_phoneme_keys.py b/scripts/startup/fork_phoneme_keys.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_phoneme_keys.py
+@@ -0,0 +1,75 @@
++"""Explicit timed shape keys from CSV, no speech recognition or phoneme guessing."""
++import bpy,csv,math
++from bpy.types import Operator
++from bpy.props import StringProperty
++from bpy_extras.io_utils import ImportHelper
++
++def _read(path,keys):
++    if not keys.use_relative:raise ValueError('Relative expression shape keys required')
++    if keys.library or keys.override_library:raise ValueError('Select local editable shape keys')
++    if keys.animation_data and (keys.animation_data.action or keys.animation_data.nla_tracks or keys.animation_data.drivers):raise ValueError('Target already has animation/drivers. Use a separate face mesh copy; existing animation is not overwritten')
++    records=[];seen=set()
++    with open(path,encoding='utf-8-sig',newline='') as f:
++        reader=csv.DictReader(f)
++        if reader.fieldnames!=['frame','shape','value']:raise ValueError('CSV header must be frame,shape,value')
++        for i,row in enumerate(reader,start=2):
++            if i>20001:raise ValueError('Maximum 20000 timed shape values')
++            if None in row or any(v is None for v in row.values()):raise ValueError('Invalid CSV row '+str(i))
++            try:frame=float(row['frame']);value=float(row['value'])
++            except ValueError:raise ValueError('Invalid number on row '+str(i))
++            if not math.isfinite(frame) or frame!=int(frame) or not -1048574<=frame<=1048574 or not math.isfinite(value):raise ValueError('Invalid frame/value on row '+str(i))
++            name=row['shape'];key=keys.key_blocks.get(name)
++            if key is None or key==keys.reference_key:raise ValueError('Unknown expression shape on row '+str(i)+': '+name)
++            if not key.slider_min<=value<=key.slider_max or key.mute:raise ValueError('Muted shape or value outside slider range on row '+str(i))
++            identity=(int(frame),name)
++            if identity in seen:raise ValueError('Duplicate frame/shape on row '+str(i))
++            seen.add(identity);records.append((int(frame),name,value))
++    if not records:raise ValueError('CSV contains no timed expression values')
++    return sorted(records)
++
++def _import(context,path):
++    ob=context.object
++    if not ob or ob.type!='MESH' or not ob.data.shape_keys:raise ValueError('Select a mesh with expression shape keys')
++    keys=ob.data.shape_keys
++    if ob.data.users>1:raise ValueError('Make the face mesh single-user first; shared shapes would animate other objects')
++    records=_read(path,keys)
++    action=bpy.data.actions.new('Timed phoneme shapes')
++    try:
++        byname={}
++        for frame,name,value in records:byname.setdefault(name,[]).append((frame,value))
++        for name,points in byname.items():
++            curve=action.fcurves.new(keys.key_blocks[name].path_from_id('value'),index=0,action_group=name)
++            curve.keyframe_points.add(len(points))
++            for key,(frame,value) in zip(curve.keyframe_points,points):key.co=(frame,value);key.interpolation='LINEAR'
++            curve.update()
++        keys.animation_data_create().action=action
++        context.view_layer.update()
++    except Exception:
++        if keys.animation_data and keys.animation_data.action==action:keys.animation_data.action=None
++        bpy.data.actions.remove(action);raise
++    return action
++
++class FORK_OT_phoneme_csv(Operator,ImportHelper):
++    bl_idname='fork.phoneme_csv';bl_label='Import Timed Phoneme Shape CSV';bl_options={'REGISTER','UNDO'}
++    filename_ext='.csv';filter_glob:StringProperty(default='*.csv',options={'HIDDEN'})
++    def draw(self,context):
++        self.layout.label(text='CSV: frame,shape,value')
++        self.layout.label(text='Exact expression shape names and integer frames.')
++        self.layout.label(text='New linear Action. Existing animation is refused.')
++        self.layout.label(text='No speech recognition or automatic phoneme mapping.')
++    def execute(self,context):
++        try:action=_import(context,self.filepath)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Created '+action.name+'. Check audio timing in playback')
++        return {'FINISHED'}
++
++def _menu(self,context):self.layout.operator('fork.phoneme_csv',icon='SHAPEKEY_DATA')
++def _install():
++    if not hasattr(bpy.types,'TOPBAR_MT_file_import'):return .1
++    bpy.types.TOPBAR_MT_file_import.append(_menu);return None
++
++def register():
++    if getattr(bpy,'_fork_phoneme_keys_registered',False):return
++    bpy.utils.register_class(FORK_OT_phoneme_csv);bpy.app.timers.register(_install,first_interval=.1)
++    bpy._fork_phoneme_keys_registered=True
++register()

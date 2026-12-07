@@ -1,0 +1,231 @@
+diff --git a/scripts/startup/fork_render_queue.py b/scripts/startup/fork_render_queue.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_render_queue.py
+@@ -0,0 +1,226 @@
++"""Session-local native background image-sequence queue.
++Pause is cooperative between frames. It does not suspend a frame in flight.
++"""
++import bpy, os, sys, tempfile, json, subprocess, uuid, time, atexit
++from bpy.types import Operator, Panel
++from bpy.props import StringProperty, IntProperty, EnumProperty
++
++JOBS=[]
++PROCESS=None
++CURRENT=None
++ROOT=None
++
++def _atomic(path,value):
++    with open(path+'.tmp','w',encoding='utf8') as f:json.dump(value,f)
++    for attempt in range(100):
++        try:os.replace(path+'.tmp',path);break
++        except PermissionError:
++            if attempt==99:raise
++            time.sleep(.01)
++
++WORKER=r'''
++import bpy,json,os,time,sys,traceback
++root=sys.argv[sys.argv.index('--')+1]
++def read(name):
++    with open(os.path.join(root,name),encoding='utf8') as f:return json.load(f)
++def write(value):
++    path=os.path.join(root,'progress.json')
++    with open(path+'.tmp','w',encoding='utf8') as f:json.dump(value,f)
++    for attempt in range(100):
++        try:os.replace(path+'.tmp',path);break
++        except PermissionError:
++            if attempt==99:raise
++            time.sleep(.01)
++job=read('job.json');scene=bpy.context.scene
++scene.render.resolution_percentage=job['percentage']
++scene.render.image_settings.file_format=job['format']
++scene.render.use_file_extension=True
++progress={'status':'RUNNING','done':[],'total':len(job['frames']),'error':''}
++try:
++    previous=read('progress.json')
++    progress['done']=[f for f in previous.get('done',[]) if f in job['frames']]
++except (FileNotFoundError,ValueError):pass
++write(progress)
++try:
++    for frame in job['frames']:
++        while True:
++            control=read('control.json')
++            if control.get('cancel'):progress['status']='CANCELLED';write(progress);sys.exit(0)
++            if not control.get('paused'):break
++            progress['status']='PAUSED';write(progress);time.sleep(.1)
++        progress['status']='RUNNING';progress['frame']=frame;write(progress)
++        scene.frame_set(frame)
++        scene.render.filepath=os.path.join(job['output'],'frame_%06d'%frame)
++        dest=scene.render.filepath+scene.render.file_extension
++        if frame in progress['done'] and os.path.isfile(dest) and os.path.getsize(dest)>0:continue
++        bpy.ops.render.render(write_still=True,scene=scene.name)
++        if not os.path.isfile(dest) or os.path.getsize(dest)==0:raise RuntimeError('Renderer did not write '+dest)
++        if frame not in progress['done']:progress['done'].append(frame)
++        write(progress)
++    progress['status']='DONE';write(progress)
++except Exception as e:
++    progress['status']='FAILED';progress['error']=str(e);write(progress)
++    traceback.print_exc();sys.exit(1)
++'''
++
++def _add(context,start,end,percentage,output):
++    global ROOT
++    if start>end:raise ValueError('Start frame must not be after end frame')
++    if not os.path.isabs(output):raise ValueError('Choose an absolute output directory')
++    fmt=context.scene.render.image_settings.file_format
++    if fmt not in {'PNG','JPEG','OPEN_EXR','TIFF','BMP','TARGA','TARGA_RAW','IRIS','JPEG2000','OPEN_EXR_MULTILAYER','WEBP','HDR'}:
++        raise ValueError('Queue currently supports image sequences; choose an image output format')
++    if not ROOT:ROOT=tempfile.mkdtemp(prefix='blender-fork-render-queue-')
++    ident=uuid.uuid4().hex[:12];folder=os.path.join(ROOT,ident);os.makedirs(folder)
++    out=os.path.join(output,'render-'+ident);os.makedirs(out)
++    snap=os.path.join(folder,'snapshot.blend')
++    original=bpy.data.filepath
++    bpy.ops.wm.save_as_mainfile(filepath=snap,copy=True,relative_remap=True,check_existing=False)
++    if bpy.data.filepath!=original:raise RuntimeError('Snapshot changed the open project path')
++    job={'id':ident,'folder':folder,'snapshot':snap,'scene':context.scene.name,'frames':list(range(start,end+1)),'percentage':percentage,'format':fmt,'output':out,'status':'QUEUED','done':[],'total':end-start+1,'error':''}
++    _atomic(os.path.join(folder,'job.json'),job)
++    _atomic(os.path.join(folder,'control.json'),{'paused':False,'cancel':False})
++    with open(os.path.join(folder,'worker.py'),'w',encoding='utf8') as f:f.write(WORKER)
++    JOBS.append(job)
++    return job
++
++def _launch(job):
++    global PROCESS,CURRENT
++    log=open(os.path.join(job['folder'],'render.log'),'ab')
++    try:
++        PROCESS=subprocess.Popen([bpy.app.binary_path,'-b',job['snapshot'],'-S',job['scene'],'--python-exit-code','1','--python',os.path.join(job['folder'],'worker.py'),'--',job['folder']],stdout=log,stderr=subprocess.STDOUT)
++    finally:log.close()
++    CURRENT=job;job['status']='STARTING'
++
++def _tick():
++    global PROCESS,CURRENT
++    if CURRENT:
++        path=os.path.join(CURRENT['folder'],'progress.json')
++        try:
++            with open(path,encoding='utf8') as f:p=json.load(f)
++            CURRENT.update({k:p[k] for k in ('status','done','total','error','frame') if k in p})
++        except (OSError,ValueError):pass
++        if PROCESS.poll() is not None:
++            if CURRENT['status'] not in {'DONE','CANCELLED','FAILED'}:
++                CURRENT['status']='FAILED';CURRENT['error']='Renderer exited unexpectedly; see render.log'
++            PROCESS=None;CURRENT=None
++    if not PROCESS:
++        job=next((j for j in JOBS if j['status']=='QUEUED'),None)
++        if job:
++            try:_launch(job)
++            except (OSError,ValueError) as e:
++                job['status']='FAILED';job['error']='Renderer could not start: '+str(e)
++                PROCESS=None;CURRENT=None
++    for win in bpy.context.window_manager.windows:
++        for area in win.screen.areas:
++            if area.type=='PROPERTIES':area.tag_redraw()
++    return .25 if PROCESS else 1.0
++
++def _control(job,action):
++    path=os.path.join(job['folder'],'control.json')
++    if action=='PAUSE':
++        _atomic(path,{'paused':True,'cancel':False});job['status']='PAUSE REQUESTED'
++    elif action=='RESUME':_atomic(path,{'paused':False,'cancel':False})
++    elif action=='CANCEL':
++        _atomic(path,{'paused':False,'cancel':True})
++        if CURRENT is job and PROCESS and PROCESS.poll() is None:
++            PROCESS.terminate();PROCESS.wait(timeout=10)
++        job['status']='CANCELLED'
++        _atomic(os.path.join(job['folder'],'progress.json'),{'status':'CANCELLED','done':job['done'],'total':job['total'],'error':''})
++    elif action=='RETRY':
++        if job['status'] not in {'FAILED','CANCELLED'}:raise ValueError('Only failed or cancelled jobs can retry')
++        _atomic(path,{'paused':False,'cancel':False});job['status']='QUEUED';job['error']=''
++        _atomic(os.path.join(job['folder'],'progress.json'),{'status':'QUEUED','done':job['done'],'total':job['total'],'error':''})
++
++class FORK_OT_queue_add(Operator):
++    bl_idname='fork.queue_add';bl_label='Queue Current Scene';bl_description='Save a separate render snapshot; keep the current project open'
++    start:IntProperty(name='Start',default=1)
++    end:IntProperty(name='End',default=250)
++    percentage:IntProperty(name='Resolution %',default=100,min=1,max=100)
++    output:StringProperty(name='Output Folder',subtype='DIR_PATH')
++    def invoke(self,context,event):
++        if not self.properties.is_property_set('start'):self.start=context.scene.frame_start
++        if not self.properties.is_property_set('end'):self.end=context.scene.frame_end
++        if not self.properties.is_property_set('output'):self.output=bpy.path.abspath(context.scene.render.filepath)
++        if not os.path.isdir(self.output):self.output=os.path.dirname(self.output)
++        if not self.output:self.output=tempfile.gettempdir()
++        return context.window_manager.invoke_props_dialog(self)
++    def draw(self,context):
++        for p in ('start','end','percentage','output'):self.layout.prop(self,p)
++        self.layout.label(text='Image sequence, unique output subfolder')
++        self.layout.label(text='Pause takes effect after the current frame')
++    def execute(self,context):
++        try:_add(context,self.start,self.end,self.percentage,bpy.path.abspath(self.output))
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Background image sequence queued')
++        return {'FINISHED'}
++
++def _shot_range(sc):
++    shots=sorted([m for m in sc.timeline_markers if m.get('fork_shot',False)],key=lambda m:m.frame)
++    valid=[m for m in shots if m.frame<=sc.frame_current]
++    if not valid:raise ValueError('Place the playhead inside a shot first')
++    m=valid[-1]
++    later=next((x.frame-1 for x in shots if x.frame>m.frame),sc.frame_end)
++    end=int(m.get('fork_end',later))
++    if not m.camera:raise ValueError('Assign a camera to this shot first')
++    if end<m.frame:raise ValueError('Shot end is before its start')
++    if sc.frame_current>end:raise ValueError('The playhead is after this shot range')
++    return m.frame,end
++
++class FORK_OT_queue_shot(Operator):
++    bl_idname='fork.queue_shot';bl_label='Queue Shot at Playhead'
++    bl_description='Queue the shot at the playhead using native camera-marker cuts'
++    def execute(self,context):
++        try:start,end=_shot_range(context.scene)
++        except ValueError as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return bpy.ops.fork.queue_add('INVOKE_DEFAULT',start=start,end=end)
++
++class FORK_OT_queue_control(Operator):
++    bl_idname='fork.queue_control';bl_label='Render Queue Control'
++    job_id:StringProperty()
++    action:EnumProperty(items=[(s,s.title(),'') for s in ('PAUSE','RESUME','CANCEL','RETRY')])
++    def execute(self,context):
++        job=next((j for j in JOBS if j['id']==self.job_id),None)
++        if not job:self.report({'ERROR'},'Queue job not found');return {'CANCELLED'}
++        try:_control(job,self.action)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_PT_render_queue(Panel):
++    bl_space_type='PROPERTIES';bl_region_type='WINDOW';bl_context='render'
++    bl_label='Background Render Queue';bl_order=-1000
++    def draw(self,context):
++        col=self.layout
++        col.operator('fork.queue_add',icon='RENDER_ANIMATION')
++        col.operator('fork.queue_shot',icon='CAMERA_DATA')
++        col.label(text='Image sequences only.')
++        col.label(text='Queue lasts this session.')
++        col.label(text='Pause waits for the current frame.')
++        for job in JOBS:
++            box=col.box();box.label(text=job['scene']+' '+job['status'])
++            box.label(text=str(len(job['done']))+' / '+str(job['total'])+' frames')
++            row=box.row(align=True)
++            actions=('RETRY',) if job['status'] in {'FAILED','CANCELLED'} else (('RESUME','CANCEL') if job['status'] in {'PAUSED','PAUSE REQUESTED'} else (('PAUSE','CANCEL') if job['status'] in {'RUNNING','STARTING'} else (('CANCEL',) if job['status']=='QUEUED' else ())))
++            for action in actions:
++                op=row.operator('fork.queue_control',text=action.title());op.job_id=job['id'];op.action=action
++            op=box.operator('wm.path_open',text='Open Output Folder',icon='FILE_FOLDER');op.filepath=job['output']
++            if job['error']:box.label(text=job['error'],icon='ERROR')
++
++def _shutdown():
++    if PROCESS and PROCESS.poll() is None:
++        try:PROCESS.terminate();PROCESS.wait(timeout=5)
++        except (OSError,subprocess.TimeoutExpired):pass
++
++def register():
++    if getattr(bpy,'_fork_queue_registered',False):return
++    for cls in (FORK_OT_queue_add,FORK_OT_queue_shot,FORK_OT_queue_control,FORK_PT_render_queue):bpy.utils.register_class(cls)
++    bpy.app.timers.register(_tick,first_interval=1,persistent=True)
++    atexit.register(_shutdown)
++    bpy._fork_queue_registered=True
++
++def unregister():
++    if PROCESS and PROCESS.poll() is None:raise RuntimeError('Cancel the active render before disabling the queue')
++    if bpy.app.timers.is_registered(_tick):bpy.app.timers.unregister(_tick)
++    for cls in (FORK_PT_render_queue,FORK_OT_queue_control,FORK_OT_queue_shot,FORK_OT_queue_add):bpy.utils.unregister_class(cls)
++    bpy._fork_queue_registered=False
++register()

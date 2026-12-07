@@ -1,0 +1,98 @@
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index 6bd8f07..a2e43a9 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -6,7 +6,7 @@ import bpy
+ 
+ # FORK: marker for CI smoke test - the fork SAVE button patch is applied.
+ FORK_TOPBAR_SAVE = True
+-from bpy.types import Header, Menu, Panel
++from bpy.types import Header, Menu, Operator, Panel
+ 
+ from bpy.app.translations import (
+     pgettext_iface as iface_,
+@@ -14,6 +14,55 @@ from bpy.app.translations import (
+ )
+ 
+ 
++# FORK: save-status state machine (brief 3, "Save System").
++# States: IDLE (nothing unsaved), DIRTY (unsaved changes, alert channel),
++# SAVED (brief confirmation after a successful save), FAILED (save error).
++# Stock Blender's Python UI only offers the alert (red) and depress (blue)
++# channels per button, so the brief's exact orange/blue/green/red palette is
++# approximated: unsaved = alert (theme orange-red), saved = depressed blue
++# with SAVED text, failed = alert with SAVE ! and an error report.
++# True green/orange fills need C++ widget work (interface_widgets.cc).
++_FORK_SAVE_STATE = 'IDLE'
++
++
++def _fork_save_reset():
++    global _FORK_SAVE_STATE
++    if _FORK_SAVE_STATE == 'SAVED':
++        _FORK_SAVE_STATE = 'IDLE'
++    return None
++
++
++def _fork_force_redraw():
++    try:
++        bpy.ops.wm.redraw_timer(type='DRAW')
++    except Exception:
++        pass
++
++
++class FORK_OT_save(Operator):
++    bl_idname = "fork.save_mainfile"
++    bl_label = "Save"
++    bl_description = "Save the project (same as Ctrl+S)"
++
++    def execute(self, context):
++        global _FORK_SAVE_STATE
++        try:
++            result = bpy.ops.wm.save_mainfile()
++        except Exception as e:
++            _FORK_SAVE_STATE = 'FAILED'
++            self.report({'ERROR'}, "Save failed: %s" % e)
++            _fork_force_redraw()
++            return {'CANCELLED'}
++        if 'FINISHED' in result:
++            _FORK_SAVE_STATE = 'SAVED'
++            bpy.app.timers.register(_fork_save_reset, first_interval=3.0)
++        else:
++            _FORK_SAVE_STATE = 'FAILED'
++            self.report({'ERROR'}, "Save failed: the file could not be written")
++        _fork_force_redraw()
++        return {'FINISHED'}
++
++
+ class TOPBAR_HT_upper_bar(Header):
+     bl_space_type = 'TOPBAR'
+ 
+@@ -48,8 +97,18 @@ class TOPBAR_HT_upper_bar(Header):
+         # calm depressed state once saved. PLAY toggles playback, STOP cancels
+         # playback and returns to the start frame.
+         save_row = layout.row(align=True)
+-        save_row.alert = bpy.data.is_dirty
+-        save_row.operator("wm.save_mainfile", text="SAVE", icon='FILE_TICK', depress=not bpy.data.is_dirty)
++        save_state = _FORK_SAVE_STATE
++        is_dirty = bpy.data.is_dirty
++        if save_state == 'FAILED':
++            save_row.alert = True
++            save_row.operator("fork.save_mainfile", text="SAVE !", icon='ERROR')
++        elif save_state == 'SAVED' and not is_dirty:
++            save_row.operator("fork.save_mainfile", text="SAVED", icon='CHECKMARK', depress=True)
++        elif is_dirty:
++            save_row.alert = True
++            save_row.operator("fork.save_mainfile", text="SAVE", icon='FILE_TICK')
++        else:
++            save_row.operator("fork.save_mainfile", text="SAVE", icon='FILE_TICK', depress=True)
+         ctrl_row = layout.row(align=True)
+         ctrl_row.operator("screen.animation_play", text="PLAY", icon='PLAY')
+         ctrl_row.operator("screen.animation_cancel", text="STOP", icon='REW')
+@@ -879,6 +938,7 @@ class TOPBAR_PT_name_marker(Panel):
+ 
+ 
+ classes = (
++    FORK_OT_save,
+     TOPBAR_HT_upper_bar,
+     TOPBAR_MT_file_context_menu,
+     TOPBAR_MT_workspace_menu,

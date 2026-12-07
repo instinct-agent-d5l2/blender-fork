@@ -1,0 +1,521 @@
+--- a/scripts/startup/fork_features.py
++++ b/scripts/startup/fork_features.py
+@@ -5,7 +5,8 @@
+ import os
+ import bpy
+ from bpy.types import Operator, Panel
+-from bpy.props import StringProperty, IntProperty
++from bpy.props import StringProperty, IntProperty, FloatProperty
++from bpy.app.handlers import persistent
+ 
+ _ALREADY = getattr(bpy, "_fork_features_registered", False)
+ 
+@@ -16,17 +17,54 @@
+                        'TRACK_TO', 'DAMPED_TRACK', 'LOCKED_TRACK', 'CHILD_OF', 'FOLLOW_PATH',
+                        'CLAMP_TO', 'IK', 'SPLINE_IK', 'SHRINKWRAP', 'PIVOT', 'FOLLOW_TRACK',
+                        'CAMERA_SOLVER', 'OBJECT_SOLVER', 'STRETCH_TO', 'ACTION', 'ARMATURE'}
++
++def _constraint_issues(ob):
++    issues = []
++    owners = [(ob.name, ob.constraints)]
++    if ob.type == 'ARMATURE' and ob.pose:
++        owners.extend((ob.name + '.' + bone.name, bone.constraints) for bone in ob.pose.bones)
++    for owner, constraints in owners:
++        for c in constraints:
++            if c.type == 'ARMATURE':
++                if not c.targets or any(t.target is None for t in c.targets):
++                    issues.append("Broken constraint: %s.%s has a missing armature target" % (owner,c.name))
++            elif c.type in _TARGET_CONSTRAINTS and hasattr(c, 'target') and c.target is None:
++                issues.append("Broken constraint: %s.%s (%s) has no target" % (owner,c.name,c.type))
++            elif c.type in _TARGET_CONSTRAINTS and hasattr(c,'target') and c.target and getattr(c,'subtarget',''):
++                if c.target.type == 'ARMATURE' and c.subtarget not in c.target.data.bones:
++                    issues.append("Broken constraint: %s.%s bone '%s' is missing" % (owner,c.name,c.subtarget))
++    return issues
++
++def _animation_reference_issues():
++    issues = []
++    for collection in (bpy.data.objects,bpy.data.shape_keys,bpy.data.materials,bpy.data.cameras,bpy.data.lights,bpy.data.scenes,bpy.data.worlds,bpy.data.node_groups):
++        for data in collection:
++            animation = data.animation_data
++            if not animation:
++                continue
++            actions = [animation.action] if animation.action else []
++            for track in animation.nla_tracks:
++                for strip in track.strips:
++                    if strip.type == 'CLIP':
++                        if strip.action:
++                            actions.append(strip.action)
++                        else:
++                            issues.append("Missing animation: %s track '%s' strip '%s'" % (data.name,track.name,strip.name))
++            for action in set(actions):
++                for curve in action.fcurves:
++                    try:
++                        data.path_resolve(curve.data_path)
++                    except (ValueError, KeyError, TypeError):
++                        issues.append("Missing animation reference: %s action '%s' path %s" % (data.name,action.name,curve.data_path))
++    return issues
+ 
+ def _animation_diagnostics():
+     issues = []
+     for ob in bpy.data.objects:
+         if ob.type == 'ARMATURE' and len(ob.data.bones) == 0:
+             issues.append("Invalid rig: armature '%s' has no bones" % ob.name)
+-        for c in getattr(ob, 'constraints', []):
+-            if c.type in _TARGET_CONSTRAINTS and getattr(c, 'target', None) is None:
+-                issues.append("Broken constraint: %s.%s (%s) has no target" % (ob.name, c.name, c.type))
+-        if ob.animation_data and ob.animation_data.action is None and not ob.animation_data.nla_tracks:
+-            pass  # animated-once objects are fine; only explicit problems are reported
++        issues.extend(_constraint_issues(ob))
++    issues.extend(_animation_reference_issues())
+     for act in bpy.data.actions:
+         for fc in act.fcurves:
+             pts = fc.keyframe_points
+@@ -48,7 +86,7 @@
+                         issues.append("Discontinuous motion: action '%s' channel %s jumps %.2f at frame %d"
+                                       % (act.name, fc.data_path, abs(vals[i + 1] - vals[i]), int(pts[i].co[0])))
+                         break
+-    # Not yet detectable: foot sliding and jitter need sampled motion analysis - reported honestly.
++    # Foot/jitter candidates are available in the explicit sampled-motion tool.
+     return issues
+ 
+ def _cinematic_diagnostics():
+@@ -80,8 +118,83 @@
+             if strip.frame_final_end > sc.frame_end:
+                 issues.append("Sequence continuity: strip '%s' (ends %d) extends past scene end %d"
+                               % (strip.name, int(strip.frame_final_end), sc.frame_end))
+-    # Not yet detectable: dropped frames and audio sync drift need playback analysis - reported honestly.
++    issues.extend(_animation_reference_issues())
++    # Playback frame drops and audio sync drift are not inferred from static data.
+     return issues
++
++def _sample_motion(context, start, end, ground_z, contact_height, slide_distance, jitter_distance):
++    """Candidate contacts/reversals, not a claim of automatic intent detection."""
++    sc = context.scene
++    ob = context.active_object
++    bone = context.active_pose_bone if ob and ob.type == 'ARMATURE' else None
++    if ob is None:
++        raise ValueError('Select a foot bone or an object first')
++    if end < start or end - start > 10000:
++        raise ValueError('Choose an ordered range of at most 10001 frames')
++    old_frame, old_camera = sc.frame_current, sc.camera
++    samples = []
++    try:
++        for frame in range(start, end + 1):
++            sc.frame_set(frame)
++            evaluated = ob.evaluated_get(context.evaluated_depsgraph_get())
++            if bone:
++                p = evaluated.matrix_world @ evaluated.pose.bones[bone.name].matrix.translation
++            else:
++                p = evaluated.matrix_world.translation
++            samples.append(p.copy())
++    finally:
++        sc.frame_set(old_frame)
++        sc.camera = old_camera
++    label = ob.name + ('.' + bone.name if bone else '')
++    issues = []
++    for i in range(1, len(samples)):
++        a, b = samples[i-1], samples[i]
++        horizontal = ((b.x-a.x)**2 + (b.y-a.y)**2)**0.5
++        if abs(a.z-ground_z) <= contact_height and abs(b.z-ground_z) <= contact_height and horizontal > slide_distance:
++            issues.append('Possible foot sliding: %s frame %d, horizontal step %.4f' % (label,start+i,horizontal))
++        if i >= 2:
++            v1, v2 = a-samples[i-2], b-a
++            if v1.length > jitter_distance and v2.length > jitter_distance and v1.dot(v2) < -0.5*v1.length*v2.length:
++                issues.append('Possible jitter: %s reverses at frame %d' % (label,start+i-1))
++    return issues
++
++class FORK_OT_motion_diagnostics(Operator):
++    bl_idname = 'fork.motion_diagnostics'
++    bl_label = 'Sample Selected Foot / Object'
++    bl_description = 'Sample world-space motion with explicit ground/contact thresholds; candidates need review'
++    start: IntProperty(name='First frame',default=1)
++    end: IntProperty(name='Last frame',default=250)
++    ground_z: FloatProperty(name='Ground Z',default=0)
++    contact_height: FloatProperty(name='Contact height tolerance',default=0.05,min=0)
++    slide_distance: FloatProperty(name='Slide step threshold',default=0.02,min=0.00001)
++    jitter_distance: FloatProperty(name='Jitter step threshold',default=0.01,min=0.00001)
++
++    def invoke(self, context, event):
++        self.start, self.end = context.scene.frame_start, context.scene.frame_end
++        return context.window_manager.invoke_props_dialog(self,width=460)
++
++    def draw(self, context):
++        col=self.layout.column()
++        col.label(text='Select a foot bone or object. World Z is up.')
++        col.label(text='Candidates only: turns and intentional steps may be flagged.')
++        for key in ('start','end','ground_z','contact_height','slide_distance','jitter_distance'):
++            col.prop(self,key)
++
++    def execute(self, context):
++        try:
++            issues=_sample_motion(context,self.start,self.end,self.ground_z,self.contact_height,self.slide_distance,self.jitter_distance)
++        except Exception as e:
++            self.report({'ERROR'},str(e))
++            return {'CANCELLED'}
++        lines=['Motion candidates - threshold-based, review required'] + (issues or ['No candidates at these thresholds'])
++        text=bpy.data.texts.get('Motion diagnostics') or bpy.data.texts.new('Motion diagnostics')
++        text.clear();text.write('\n'.join(lines))
++        def draw(menu, ctx):
++            for line in lines[:24]: menu.layout.label(text=line)
++            if len(lines)>24: menu.layout.label(text='Full result in Text Editor: Motion diagnostics')
++        context.window_manager.popup_menu(draw,title='Motion sample',icon='VIEWZOOM')
++        self.report({'INFO'},'%d candidate(s); full result in Motion diagnostics text' % len(issues))
++        return {'FINISHED'}
+ 
+ class FORK_OT_diagnostics(Operator):
+     bl_idname = "fork.diagnostics"
+@@ -95,7 +208,7 @@
+         if issues:
+             self.report({'WARNING'}, "%d problem(s) found - see Check popup" % len(issues))
+         else:
+-            self.report({'INFO'}, "No problems found")
++            self.report({'INFO'}, "No issues found by these checks")
+         return context.window_manager.invoke_popup(self, width=420) if True else {'FINISHED'}
+ 
+     def draw(self, context):
+@@ -104,13 +217,16 @@
+         col.label(text="Diagnostics - %s workspace" % ws, icon='VIEWZOOM')
+         issues = getattr(self, "_issues", [])
+         if not issues:
+-            col.label(text="No problems found.", icon='CHECKMARK')
++            col.label(text="No issues found by these checks.", icon='CHECKMARK')
+         else:
+             for line in issues[:30]:
+                 col.label(text=line, icon='ERROR')
+             if len(issues) > 30:
+                 col.label(text="... and %d more" % (len(issues) - 30))
+-        col.label(text="Not checked yet: foot sliding, jitter, dropped frames, audio sync drift.")
++        if ws != 'Cinematics':
++            col.operator("fork.motion_diagnostics", text="Sample selected foot / object")
++        col.label(text="Not checked: dropped frames or audio sync drift.")
++        col.label(text="Foot/jitter sampling is threshold-based and needs review.")
+ 
+ def _draw_topbar_check(self, context):
+     if getattr(context.region, 'alignment', 'LEFT') != 'RIGHT':
+@@ -128,7 +244,8 @@
+     def execute(self, context):
+         sc = context.scene
+         n = len(sc.timeline_markers) + 1
+-        m = sc.timeline_markers.new("SHOT_%02d" % n, frame=sc.frame_current)
++        m = sc.timeline_markers.new(_unique_shot(sc, "SHOT_%02d" % n), frame=sc.frame_current)
++        m["fork_shot"] = True
+         m.camera = sc.camera
+         return {'FINISHED'}
+ 
+@@ -169,6 +286,220 @@
+         m = sc.timeline_markers.get(self.marker)
+         if m is not None:
+             sc.timeline_markers.remove(m)
++        return {'FINISHED'}
++
++# Shot metadata stays on Blender's native camera markers and saves in .blend.
++def _shot_end(sc, marker):
++    following = [m.frame for m in sc.timeline_markers if m.frame > marker.frame and m.camera]
++    return int(marker.get('fork_end', min(following) - 1 if following else sc.frame_end))
++
++def _unique_shot(sc, name):
++    base = name or 'Shot'
++    name = base
++    n = 2
++    while sc.timeline_markers.get(name):
++        name = '%s.%03d' % (base, n)
++        n += 1
++    return name
++
++class FORK_OT_shot_edit(Operator):
++    bl_idname = 'fork.shot_edit'
++    bl_label = 'Shot Details'
++    bl_options = {'REGISTER', 'UNDO'}
++    marker: StringProperty()
++    shot_name: StringProperty(name='Name')
++    start: IntProperty(name='Start')
++    end: IntProperty(name='End (inclusive)')
++    description: StringProperty(name='Description')
++    notes: StringProperty(name='Notes')
++    continuity: StringProperty(name='Continuity notes')
++    transition: StringProperty(name='Transition notes')
++
++    def invoke(self, context, event):
++        m = context.scene.timeline_markers.get(self.marker)
++        if m is None:
++            return {'CANCELLED'}
++        self.shot_name, self.start = m.name, m.frame
++        self.end = _shot_end(context.scene, m)
++        for k in ('description', 'notes', 'continuity', 'transition'):
++            setattr(self, k, m.get('fork_' + k, ''))
++        return context.window_manager.invoke_props_dialog(self, width=480)
++
++    def execute(self, context):
++        m = context.scene.timeline_markers.get(self.marker)
++        if m is None or self.end < self.start:
++            self.report({'ERROR'}, 'Shot missing or end is before start')
++            return {'CANCELLED'}
++        other = context.scene.timeline_markers.get(self.shot_name)
++        if other is not None and other != m:
++            self.report({'ERROR'}, 'Another marker already uses that name')
++            return {'CANCELLED'}
++        m.name, m.frame = self.shot_name or m.name, self.start
++        m['fork_shot'] = True
++        m['fork_end'] = self.end
++        for k in ('description', 'notes', 'continuity', 'transition'):
++            m['fork_' + k] = getattr(self, k)
++        return {'FINISHED'}
++
++class FORK_OT_shot_reuse(Operator):
++    bl_idname = 'fork.shot_reuse'
++    bl_label = 'Reuse Shot Here'
++    bl_description = 'Copy the camera assignment and shot metadata to the current frame; scene data stays shared'
++    bl_options = {'REGISTER', 'UNDO'}
++    marker: StringProperty()
++
++    def execute(self, context):
++        sc = context.scene
++        source = sc.timeline_markers.get(self.marker)
++        if source is None:
++            return {'CANCELLED'}
++        duration = max(1, _shot_end(sc, source) - source.frame + 1)
++        m = sc.timeline_markers.new(_unique_shot(sc, source.name), frame=sc.frame_current)
++        m.camera = source.camera
++        for key in source.keys():
++            if key.startswith('fork_'):
++                m[key] = source[key]
++        m['fork_shot'] = True
++        m['fork_end'] = m.frame + duration - 1
++        return {'FINISHED'}
++
++class FORK_OT_shot_template(Operator):
++    bl_idname = 'fork.shot_template'
++    bl_label = 'Save Shot Template'
++    bl_description = 'Store this shot as a reusable template inside this project'
++    bl_options = {'REGISTER', 'UNDO'}
++    marker: StringProperty()
++
++    def execute(self, context):
++        sc = context.scene
++        m = sc.timeline_markers.get(self.marker)
++        if m is None:
++            return {'CANCELLED'}
++        templates = dict(sc.get('fork_shot_templates', {}))
++        templates[m.name] = dict(duration=max(1, _shot_end(sc,m)-m.frame+1),
++                                 camera=m.camera.name if m.camera else '',
++                                 description=m.get('fork_description',''),
++                                 notes=m.get('fork_notes',''),
++                                 continuity=m.get('fork_continuity',''),
++                                 transition=m.get('fork_transition',''))
++        sc['fork_shot_templates'] = templates
++        return {'FINISHED'}
++
++class FORK_OT_shot_from_template(Operator):
++    bl_idname = 'fork.shot_from_template'
++    bl_label = 'Add From Template'
++    bl_options = {'REGISTER', 'UNDO'}
++    template: StringProperty()
++
++    def execute(self, context):
++        sc = context.scene
++        t = sc.get('fork_shot_templates', {}).get(self.template)
++        if t is None:
++            return {'CANCELLED'}
++        m = sc.timeline_markers.new(_unique_shot(sc, self.template), frame=sc.frame_current)
++        cam = bpy.data.objects.get(t.get('camera', ''))
++        m.camera = cam if cam and cam.type == 'CAMERA' else None
++        m['fork_shot'] = True
++        m['fork_end'] = m.frame + int(t.get('duration', 1)) - 1
++        for key in ('description','notes','continuity','transition'):
++            m['fork_' + key] = t.get(key, '')
++        return {'FINISHED'}
++
++class FORK_OT_shot_thumbnail(Operator):
++    bl_idname = 'fork.shot_thumbnail'
++    bl_label = 'Capture Shot Thumbnail'
++    bl_description = 'Render a small camera thumbnail at the shot start; pack it in this .blend'
++    marker: StringProperty()
++
++    def execute(self, context):
++        import tempfile
++        sc = context.scene
++        m = sc.timeline_markers.get(self.marker)
++        if m is None or m.camera is None:
++            self.report({'ERROR'}, 'Assign a camera before capturing a thumbnail')
++            return {'CANCELLED'}
++        r = sc.render
++        old = (sc.camera, sc.frame_current, r.resolution_x, r.resolution_y,
++               r.resolution_percentage, r.filepath, r.image_settings.file_format, r.use_sequencer)
++        try:
++            sc.frame_set(m.frame)
++            sc.camera = m.camera
++            r.resolution_x, r.resolution_y, r.resolution_percentage = 128, 72, 100
++            r.image_settings.file_format = 'PNG'
++            r.use_sequencer = False
++            with tempfile.TemporaryDirectory(prefix='blender-shot-') as d:
++                r.filepath = os.path.join(d, 'thumbnail.png')
++                bpy.ops.render.render(write_still=True)
++                img = bpy.data.images.load(r.filepath, check_existing=False)
++                img.name = 'Shot thumbnail: ' + m.name
++                img.pack()
++                img.use_fake_user = True
++                m['fork_thumbnail'] = img.name
++        except Exception as e:
++            self.report({'ERROR'}, 'Thumbnail failed: %s' % e)
++            return {'CANCELLED'}
++        finally:
++            sc.camera, frame, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath, fmt, r.use_sequencer = old
++            r.image_settings.file_format = fmt
++            sc.frame_set(frame)
++        return {'FINISHED'}
++
++_thumbnail_pending = set()
++
++def _thumbnail_icon(img):
++    # Blender forbids ID writes during panel draw. Populate previews in a
++    # one-shot timer, including after file reopen, then redraw the sidebar.
++    preview = img.preview_ensure()
++    if not preview.image_size[0] and img.name not in _thumbnail_pending:
++        name = img.name
++        _thumbnail_pending.add(name)
++        def populate():
++            try:
++                image = bpy.data.images.get(name)
++                if image and image.has_data:
++                    p = image.preview_ensure()
++                    p.image_size = image.size[:]
++                    p.image_pixels_float = image.pixels[:]
++                    for wm in bpy.data.window_managers:
++                        for win in wm.windows:
++                            for area in win.screen.areas:
++                                if area.type == 'SEQUENCE_EDITOR':
++                                    area.tag_redraw()
++            finally:
++                _thumbnail_pending.discard(name)
++        bpy.app.timers.register(populate, first_interval=0.05)
++    return preview.icon_id
++
++class FORK_OT_shot_dissolve(Operator):
++    bl_idname = 'fork.shot_dissolve'
++    bl_label = 'Dissolve Selected Shot Strips'
++    bl_description = 'Add a native cross dissolve across the overlap of two selected non-audio sequencer strips; camera markers remain cuts'
++    bl_options = {'REGISTER', 'UNDO'}
++
++    def execute(self, context):
++        sc = context.scene
++        editor = sc.sequence_editor
++        strips = [s for s in editor.sequences if s.select] if editor else []
++        if len(strips) != 2 or any(s.type == 'SOUND' for s in strips):
++            self.report({'ERROR'}, 'Select exactly two overlapping visual strips in the sequencer')
++            return {'CANCELLED'}
++        strips.sort(key=lambda s: (s.frame_final_start, s.channel))
++        a,b = strips
++        start, end = max(a.frame_final_start,b.frame_final_start), min(a.frame_final_end,b.frame_final_end)
++        if end <= start:
++            self.report({'ERROR'}, 'The two strips must overlap before adding a dissolve')
++            return {'CANCELLED'}
++        channel = max(s.channel for s in editor.sequences) + 1
++        if channel > 128:
++            self.report({'ERROR'}, 'No free channel above these strips')
++            return {'CANCELLED'}
++        try:
++            effect = editor.sequences.new_effect('Shot dissolve', 'GAMMA_CROSS', channel, start, frame_end=end, seq1=a, seq2=b)
++        except Exception as e:
++            self.report({'ERROR'}, str(e))
++            return {'CANCELLED'}
++        for strip in editor.sequences: strip.select = strip == effect
++        editor.active_strip = effect
+         return {'FINISHED'}
+ 
+ class FORK_PT_shot_manager(Panel):
+@@ -181,36 +512,70 @@
+         layout = self.layout
+         sc = context.scene
+         layout.operator("fork.shot_add", icon='ADD')
++        layout.operator("fork.shot_dissolve", text="Dissolve selected strips")
+         markers = sorted(sc.timeline_markers, key=lambda m: m.frame)
+         if not markers:
+             layout.label(text="No shots yet.")
+         for i, m in enumerate(markers):
+-            end = markers[i + 1].frame if i + 1 < len(markers) else sc.frame_end
++            end = _shot_end(sc, m)
+             box = layout.box()
+             row = box.row(align=True)
+             op = row.operator("fork.shot_jump", text=m.name, icon='CAMERA_DATA')
+             op.marker = m.name
+-            row.label(text="f%d (%df)" % (m.frame, max(0, end - m.frame)))
++            row.label(text="f%d (%df)" % (m.frame, max(0, end - m.frame + 1)))
+             row = box.row(align=True)
+             row.label(text="Cam: %s" % (m.camera.name if m.camera else "-"))
+             op = row.operator("fork.shot_bind_camera", text="", icon='LINKED')
+             op.marker = m.name
+             op = row.operator("fork.shot_remove", text="", icon='X')
+             op.marker = m.name
++            row = box.row(align=True)
++            for op_id, text in (('fork.shot_edit','Details'), ('fork.shot_reuse','Reuse'), ('fork.shot_template','Template')):
++                op = row.operator(op_id, text=text)
++                op.marker = m.name
++            op = box.operator('fork.shot_thumbnail', text='Capture thumbnail', icon='RENDER_STILL')
++            op.marker = m.name
++            img = bpy.data.images.get(m.get('fork_thumbnail',''))
++            if img:
++                try:
++                    box.template_icon(icon_value=_thumbnail_icon(img), scale=6)
++                except Exception:
++                    box.label(text='Thumbnail preview unavailable')
++            for key, label in (('description','Description'),('notes','Notes'),('continuity','Continuity'),('transition','Transition')):
++                text = m.get('fork_' + key,'')
++                if text:
++                    box.label(text=label + ': ' + text[:52])
++        templates = sc.get('fork_shot_templates', {})
++        if templates:
++            layout.label(text='Project templates')
++            for name in templates.keys():
++                op = layout.operator('fork.shot_from_template', text=name, icon='ADD')
++                op.template = name
+ 
+ # ---------------------------------------------------------------- register
+ 
+-_CLASSES = (FORK_OT_diagnostics,
++_CLASSES = (FORK_OT_motion_diagnostics, FORK_OT_diagnostics,
+             FORK_OT_shot_add, FORK_OT_shot_jump, FORK_OT_shot_bind_camera,
+-            FORK_OT_shot_remove, FORK_PT_shot_manager)
++            FORK_OT_shot_remove, FORK_OT_shot_edit, FORK_OT_shot_reuse,
++            FORK_OT_shot_template, FORK_OT_shot_from_template,
++            FORK_OT_shot_thumbnail, FORK_OT_shot_dissolve, FORK_PT_shot_manager)
+ 
+ def _append_header_draws():
+     # Editor header RNA types do not exist yet when scripts/startup runs, so
+     # these appends must be deferred until the UI types are registered.
+     if hasattr(bpy.types, 'TOPBAR_HT_upper_bar'):
++        try:
++            bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar_check)
++        except (ValueError, AttributeError):
++            pass
+         bpy.types.TOPBAR_HT_upper_bar.append(_draw_topbar_check)
+         return None
+     return 0.5
++
++@persistent
++def _features_load_post(_):
++    if not bpy.app.timers.is_registered(_append_header_draws):
++        bpy.app.timers.register(_append_header_draws, first_interval=0.1)
+ 
+ def register():
+     global _ALREADY
+@@ -221,8 +586,20 @@
+     bpy._fork_features_registered = True
+     _ALREADY = True
+     bpy.app.timers.register(_append_header_draws, first_interval=0.5)
++    bpy.app.handlers.load_post.append(_features_load_post)
+ 
+ def unregister():
++    global _ALREADY
++    if _features_load_post in bpy.app.handlers.load_post:
++        bpy.app.handlers.load_post.remove(_features_load_post)
++    if bpy.app.timers.is_registered(_append_header_draws):
++        bpy.app.timers.unregister(_append_header_draws)
++    try:
++        bpy.types.TOPBAR_HT_upper_bar.remove(_draw_topbar_check)
++    except (ValueError, AttributeError):
++        pass
++    bpy._fork_features_registered = False
++    _ALREADY = False
+     for cls in reversed(_CLASSES):
+         bpy.utils.unregister_class(cls)
+ 

@@ -1,0 +1,68 @@
+diff --git a/scripts/startup/fork_asset_replace.py b/scripts/startup/fork_asset_replace.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_asset_replace.py
+@@ -0,0 +1,63 @@
++"""Replace explicit native asset data while preserving the selected object.
++Never delete objects or rewire rigs. Unsupported cases fail before any change.
++"""
++import bpy
++from bpy.types import Operator
++from bpy.props import StringProperty,EnumProperty
++
++def _replace(context,kind,name):
++    collections={'OBJECT':bpy.data.objects,'MATERIAL':bpy.data.materials,'WORLD':bpy.data.worlds,'COLLECTION':bpy.data.collections}
++    if kind not in collections:raise ValueError('Only mesh, material, world and collection-instance replacements are supported')
++    asset=collections[kind].get(name)
++    if not asset or not asset.asset_data:raise ValueError('Choose an existing marked native asset')
++    scene=context.scene;ob=context.object
++    if kind=='WORLD':
++        if scene.library:raise ValueError('Linked scene is read-only')
++        scene.world=asset;return
++    if ob is None or ob.library or ob.override_library:raise ValueError('Select a local editable target object')
++    if ob.mode!='OBJECT':raise ValueError('Return to Object Mode before replacement')
++    if kind=='MATERIAL':
++        if not hasattr(ob.data,'materials') or not ob.material_slots:raise ValueError('Target needs an existing material slot')
++        if ob.active_material_index>=len(ob.material_slots):raise ValueError('Select an existing material slot')
++        slot=ob.material_slots[ob.active_material_index]
++        if slot.link=='DATA' and (ob.data.library or ob.data.users>1):raise ValueError('Shared/linked mesh materials: make target data single-user first')
++        slot.material=asset;return
++    if kind=='COLLECTION':
++        if ob.type!='EMPTY' or ob.instance_type!='COLLECTION':raise ValueError('Select an existing collection-instance object')
++        # Reject recursive nesting: target must not be a member of source asset.
++        pending=[asset];seen=set()
++        while pending:
++            collection=pending.pop()
++            if collection.as_pointer() in seen:continue
++            seen.add(collection.as_pointer())
++            for member in collection.all_objects:
++                if member==ob:raise ValueError('Collection depends on this target; replacement would be recursive')
++                if member.instance_type=='COLLECTION' and member.instance_collection:pending.append(member.instance_collection)
++        ob.instance_collection=asset;return
++    if asset==ob:raise ValueError('Asset and target are the same object')
++    if ob.type!='MESH' or asset.type!='MESH':raise ValueError('Object replacement currently supports mesh data only')
++    if ob.modifiers or asset.modifiers or ob.vertex_groups or asset.vertex_groups or ob.data.shape_keys or asset.data.shape_keys:
++        raise ValueError('Rigged, modified or shape-key meshes need a dedicated remap; nothing was changed')
++    if ob.data.animation_data or asset.data.animation_data:raise ValueError('Animated mesh data needs a dedicated remap')
++    if ob.mode!='OBJECT':raise ValueError('Return to Object Mode first')
++    ob.data=asset.data
++
++class FORK_OT_replace_native_asset(Operator):
++    bl_idname='fork.replace_native_asset';bl_label='Replace Selected Asset Data';bl_options={'REGISTER','UNDO'}
++    bl_description='Keep target object, transform, parenting and object animation. No automatic rig remapping'
++    kind:EnumProperty(items=[(k,k.title(),'Native asset kind') for k in ('OBJECT','MATERIAL','WORLD','COLLECTION')])
++    name:StringProperty(name='Asset name')
++    def invoke(self,context,event):return context.window_manager.invoke_confirm(self,event)
++    def draw(self,context):
++        self.layout.label(text='Use '+self.kind.lower()+' asset: '+self.name)
++        self.layout.label(text='Keep target object and transform.')
++    def execute(self,context):
++        try:_replace(context,self.kind,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Native asset data replaced; target object retained')
++        return {'FINISHED'}
++
++def register():
++    if getattr(bpy,'_fork_asset_replace_registered',False):return
++    bpy.utils.register_class(FORK_OT_replace_native_asset);bpy._fork_asset_replace_registered=True
++register()

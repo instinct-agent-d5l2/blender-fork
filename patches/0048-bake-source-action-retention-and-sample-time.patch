@@ -1,0 +1,31 @@
+--- a/scripts/startup/fork_motion_tools.py
++++ b/scripts/startup/fork_motion_tools.py
+@@ -14,13 +14,25 @@
+         return context.window_manager.invoke_props_dialog(self,width=420)
+     def draw(self,context):
+         for name in ('start','end','step'):self.layout.prop(self,name)
+-        self.layout.label(text='New Action. Source constraints and NLA remain.')
++        self.layout.label(text='New Action. Sources retained with Fake User.')
++        self.layout.label(text='Constraints and NLA remain; review their influence.')
+         self.layout.label(text='Review NLA influence before playback.')
+     def execute(self,context):
+-        if self.start>self.end:self.report({'ERROR'},'Start is after end');return {'CANCELLED'}
++        if self.start>self.end or self.end-self.start>10000:self.report({'ERROR'},'Choose an ordered range of at most 10001 frames');return {'CANCELLED'}
+         if not context.object:self.report({'ERROR'},'Select an object or pose rig');return {'CANCELLED'}
+-        try:return bpy.ops.nla.bake(frame_start=self.start,frame_end=self.end,step=self.step,only_selected=True,visual_keying=True,clear_constraints=False,clear_parents=False,use_current_action=False,clean_curves=False,bake_types={'POSE'} if context.object.mode=='POSE' else {'OBJECT'})
++        objects=[context.object] if context.object.mode=='POSE' else list(context.selected_objects)
++        if any(ob.library or ob.override_library for ob in objects):self.report({'ERROR'},'Use local editable objects for baking');return {'CANCELLED'}
++        sources={ob.animation_data.action for ob in objects if ob.animation_data and ob.animation_data.action}
++        frame,subframe,camera=context.scene.frame_current,context.scene.frame_subframe,context.scene.camera
++        try:
++            result=bpy.ops.nla.bake(frame_start=self.start,frame_end=self.end,step=self.step,only_selected=True,visual_keying=True,clear_constraints=False,clear_parents=False,use_current_action=False,clean_curves=False,bake_types={'POSE'} if context.object.mode=='POSE' else {'OBJECT'})
++            if 'FINISHED' in result:
++                for action in sources:action.use_fake_user=True
++            return result
+         except Exception as e:self.report({'ERROR'},'Bake failed: '+str(e));return {'CANCELLED'}
++        finally:
++            context.scene.frame_set(frame,subframe=subframe)
++            context.scene.camera=camera
+ 
+ class FORK_PT_motion_tools(Panel):
+     bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Motion Tools'

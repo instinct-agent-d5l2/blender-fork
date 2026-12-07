@@ -1,0 +1,84 @@
+diff --git a/scripts/startup/fork_foot_lock.py b/scripts/startup/fork_foot_lock.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_foot_lock.py
+@@ -0,0 +1,79 @@
++"""Explicit chosen control-bone position lock and separate whole-pose bake.
++No automatic contact detection, foot orientation or IK-chain solving.
++"""
++import bpy,re
++from bpy.types import Operator,Panel
++from bpy.props import IntProperty
++
++def _lock(context,start,end):
++    rig=context.object;bone=context.active_pose_bone
++    if not rig or rig.type!='ARMATURE' or rig.mode!='POSE' or not bone:raise ValueError('Select the control bone in Pose Mode')
++    if rig.library or rig.override_library or rig.data.library or rig.data.users>1:raise ValueError('Use a local single-user rig copy')
++    if start>end or end-start>1000:raise ValueError('Use 1-1001 frames')
++    if rig.constraints or any(b.constraints for b in rig.pose.bones):raise ValueError('Use a rig copy without constraints; IK/constraint rigs need a dedicated control workflow')
++    anim=rig.animation_data
++    if not anim or not anim.action or anim.nla_tracks or anim.drivers:raise ValueError('Use a single active source Action, no NLA/drivers')
++    transform_path=re.compile(r'^pose\.bones\["(?:[^"\\]|\\.)*"\]\.(location|rotation_euler|rotation_quaternion|rotation_axis_angle|scale)$')
++    if any(not transform_path.fullmatch(f.data_path) for f in anim.action.fcurves):raise ValueError('Source Action includes non-transform channels. Use a pose-transform-only rig copy')
++    if abs(rig.matrix_world.determinant())<1e-8:raise ValueError('Rig transform is singular')
++    source=anim.action;was_fake=source.use_fake_user;scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe
++    active=rig.data.bones.active;selection={b.name:b.select for b in rig.data.bones};transforms={b.name:(b.rotation_mode,b.matrix_basis.copy()) for b in rig.pose.bones}
++    marker=None;constraint=None;result=None
++    try:
++        scene.frame_set(start);context.view_layer.update();evaluated=rig.evaluated_get(context.evaluated_depsgraph_get());position=evaluated.matrix_world@evaluated.pose.bones[bone.name].head
++        marker=bpy.data.objects.new('Temporary contact anchor',None);scene.collection.objects.link(marker);marker.location=position
++        constraint=bone.constraints.new('COPY_LOCATION');constraint.target=marker;constraint.target_space='WORLD';constraint.owner_space='WORLD'
++        for b in rig.data.bones:b.select=True
++        outcome=bpy.ops.nla.bake(frame_start=start,frame_end=end,step=1,only_selected=True,visual_keying=True,clear_constraints=False,clear_parents=False,use_current_action=False,clean_curves=False,bake_types={'POSE'})
++        if outcome!={'FINISHED'}:raise RuntimeError('Native contact bake failed')
++        result=anim.action
++        if result is None or result==source:raise RuntimeError('No separate baked Action')
++        result.name='Position lock '+bone.name+' '+str(start)+'-'+str(end)
++        source.use_fake_user=True
++        return result
++    except Exception:
++        if anim.action and anim.action!=source:
++            failed=anim.action;anim.action=source
++            if failed.users==0:bpy.data.actions.remove(failed)
++        else:anim.action=source
++        source.use_fake_user=was_fake
++        for name,(mode,matrix) in transforms.items():rig.pose.bones[name].rotation_mode=mode;rig.pose.bones[name].matrix_basis=matrix
++        raise
++    finally:
++        if constraint:bone.constraints.remove(constraint)
++        if marker:bpy.data.objects.remove(marker,do_unlink=True)
++        for b in rig.data.bones:b.select=selection[b.name]
++        rig.data.bones.active=active;scene.frame_set(frame,subframe=sub);context.view_layer.update()
++
++class FORK_OT_foot_position_lock(Operator):
++    bl_idname='fork.foot_position_lock';bl_label='Bake Chosen Bone Position Lock';bl_options={'REGISTER','UNDO'}
++    start:IntProperty(name='Contact start',default=1);end:IntProperty(name='Contact end',default=24)
++    def invoke(self,context,event):
++        self.start=context.scene.frame_current;self.end=min(self.start+24,context.scene.frame_end)
++        return context.window_manager.invoke_props_dialog(self,width=460)
++    def draw(self,context):
++        self.layout.prop(self,'start');self.layout.prop(self,'end')
++        self.layout.label(text='Pin active bone head to its position at start.')
++        self.layout.label(text='Bake all pose bones to a new Action for this range.')
++        self.layout.label(text='Source Action kept. No keys outside this range.')
++        self.layout.label(text='Clean single-Action rig only. No IK/contact inference.')
++    def execute(self,context):
++        try:action=_lock(context,self.start,self.end)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},action.name+' active. Source Action retained; review the range')
++        return {'FINISHED'}
++
++class FORK_PT_foot_lock(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Explicit Contact Position Bake'
++    @classmethod
++    def poll(cls,context):return context.object and context.object.type=='ARMATURE'
++    def draw(self,context):
++        self.layout.operator('fork.foot_position_lock',icon='CONSTRAINT_BONE')
++        self.layout.label(text='Chosen bone head, explicit range.')
++        self.layout.label(text='Clean rig copy, no IK solving.')
++
++def register():
++    if getattr(bpy,'_fork_foot_lock_registered',False):return
++    for c in (FORK_OT_foot_position_lock,FORK_PT_foot_lock):bpy.utils.register_class(c)
++    bpy._fork_foot_lock_registered=True
++register()

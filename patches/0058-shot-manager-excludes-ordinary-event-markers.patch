@@ -1,0 +1,13 @@
+--- a/scripts/startup/fork_features.py
++++ b/scripts/startup/fork_features.py
+@@ -514,7 +514,9 @@
+         sc = context.scene
+         layout.operator("fork.shot_add", icon='ADD')
+         layout.operator("fork.shot_dissolve", text="Dissolve selected strips")
+-        markers = sorted(sc.timeline_markers, key=lambda m: m.frame)
++        # Keep ordinary event/frame markers out of shot editing controls.
++        # Native camera cuts are shots even without our optional metadata.
++        markers = sorted((m for m in sc.timeline_markers if m.camera or m.get('fork_shot', False)), key=lambda m: m.frame)
+         if not markers:
+             layout.label(text="No shots yet.")
+         for i, m in enumerate(markers):

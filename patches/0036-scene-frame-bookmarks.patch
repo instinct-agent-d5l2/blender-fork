@@ -1,0 +1,84 @@
+diff --git a/scripts/startup/fork_bookmarks.py b/scripts/startup/fork_bookmarks.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_bookmarks.py
+@@ -0,0 +1,79 @@
++"""Named frame bookmarks stored in the scene, separate from camera/event markers."""
++import bpy
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,BoolProperty
++
++def _save(scene,name,replace=False):
++    name=name.strip()
++    if not name:raise ValueError('Enter a bookmark name')
++    if scene.library or scene.override_library:raise ValueError('Scene is not locally editable')
++    bank=dict(scene.get('fork_frame_bookmarks',{}))
++    if name in bank and not replace:raise ValueError('Bookmark exists. Enable Replace to overwrite')
++    bank[name]=int(scene.frame_current);scene['fork_frame_bookmarks']=bank
++    return bank[name]
++
++def _jump(scene,name):
++    bank=scene.get('fork_frame_bookmarks',{})
++    if name not in bank:raise ValueError('Bookmark not found')
++    scene.frame_set(int(bank[name]));return scene.frame_current
++
++def _remove(scene,name):
++    if scene.library or scene.override_library:raise ValueError('Scene is not locally editable')
++    bank=dict(scene.get('fork_frame_bookmarks',{}))
++    if name not in bank:raise ValueError('Bookmark not found')
++    del bank[name];scene['fork_frame_bookmarks']=bank
++
++class FORK_OT_bookmark_save(Operator):
++    bl_idname='fork.bookmark_save';bl_label='Bookmark Current Frame';bl_options={'REGISTER','UNDO'}
++    name:StringProperty(name='Name')
++    replace:BoolProperty(name='Replace existing bookmark',default=False)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=400)
++    def draw(self,context):self.layout.prop(self,'name');self.layout.prop(self,'replace')
++    def execute(self,context):
++        try:_save(context.scene,self.name,self.replace)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_bookmark_jump(Operator):
++    bl_idname='fork.bookmark_jump';bl_label='Jump to Bookmark'
++    name:StringProperty()
++    def execute(self,context):
++        try:_jump(context.scene,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_bookmark_remove(Operator):
++    bl_idname='fork.bookmark_remove';bl_label='Remove Bookmark';bl_options={'REGISTER','UNDO'}
++    name:StringProperty()
++    def invoke(self,context,event):return context.window_manager.invoke_confirm(self,event)
++    def execute(self,context):
++        try:_remove(context.scene,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class _Bookmarks:
++    bl_region_type='UI';bl_category='Scene';bl_label='Frame Bookmarks'
++    def draw(self,context):
++        col=self.layout;sc=context.scene
++        col.operator('fork.bookmark_save',icon='BOOKMARKS')
++        col.prop(sc,'fork_bookmark_search',text='',icon='VIEWZOOM')
++        names=sorted(n for n in sc.get('fork_frame_bookmarks',{}) if sc.fork_bookmark_search.casefold() in n.casefold())
++        for name in names[:30]:
++            row=col.row(align=True)
++            op=row.operator('fork.bookmark_jump',text=str(sc['fork_frame_bookmarks'][name])+' '+name);op.name=name
++            op=row.operator('fork.bookmark_remove',text='',icon='X');op.name=name
++        if not names:col.label(text='No matching bookmarks')
++        if len(names)>30:col.label(text='First 30. Narrow search.')
++        col.label(text='Frame only, not camera/view presets.')
++
++class FORK_PT_bookmarks_sequence(_Bookmarks,Panel):bl_space_type='SEQUENCE_EDITOR'
++class FORK_PT_bookmarks_dope(_Bookmarks,Panel):bl_space_type='DOPESHEET_EDITOR'
++class FORK_PT_bookmarks_nla(_Bookmarks,Panel):bl_space_type='NLA_EDITOR'
++class FORK_PT_bookmarks_graph(_Bookmarks,Panel):bl_space_type='GRAPH_EDITOR'
++
++def register():
++    if getattr(bpy,'_fork_bookmarks_registered',False):return
++    bpy.types.Scene.fork_bookmark_search=StringProperty(name='Find frame bookmarks',options={'TEXTEDIT_UPDATE'})
++    for c in (FORK_OT_bookmark_save,FORK_OT_bookmark_jump,FORK_OT_bookmark_remove,FORK_PT_bookmarks_sequence,FORK_PT_bookmarks_dope,FORK_PT_bookmarks_nla,FORK_PT_bookmarks_graph):bpy.utils.register_class(c)
++    bpy._fork_bookmarks_registered=True
++register()

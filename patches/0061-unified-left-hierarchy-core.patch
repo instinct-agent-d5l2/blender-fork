@@ -1,0 +1,219 @@
+diff --git a/scripts/startup/fork_unified_hierarchy.py b/scripts/startup/fork_unified_hierarchy.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -0,0 +1,214 @@
++"""Unified left-side hierarchy for the Animation and Cinematics workspaces.
++
++Uses native Blender objects, timeline markers and sequence strips. Asset Browser
++placement remains Blender's native drop behavior; this module does not attempt
++to intercept internal Asset Browser drag events.
++"""
++import bpy
++from bpy.types import Operator, Panel
++from bpy.props import StringProperty, BoolProperty, EnumProperty
++
++def _in_scope(context):
++    return bool(context.workspace and context.workspace.name.startswith(("Animation", "Cinematics")))
++
++def _scene_objects(context):
++    query = context.scene.fork_unified_search.casefold()
++    role = context.scene.fork_unified_role
++    values = []
++    for ob in context.scene.objects:
++        if query not in ob.name.casefold():
++            continue
++        if role != "ALL" and ob.get("fork_scene_role") != role:
++            continue
++        values.append(ob)
++    return sorted(values, key=lambda ob: ob.name.casefold())
++
++def _sequence_items(context):
++    sc = context.scene
++    query = sc.fork_unified_search.casefold()
++    items = []
++    for marker in sc.timeline_markers:
++        if query in marker.name.casefold():
++            is_shot = bool(marker.camera or marker.get("fork_shot", False))
++            items.append(("SHOT" if is_shot else "EVENT", marker.name, marker.frame, marker))
++    ed = sc.sequence_editor
++    if ed:
++        for strip in ed.sequences_all:
++            if query in strip.name.casefold():
++                items.append(("STRIP", strip.name, strip.frame_final_start, strip))
++    return sorted(items, key=lambda item: (item[2], item[1].casefold()))
++
++def _draw_collection_tree(layout, context, collection, seen, depth=0):
++    """Draw native collection nesting and each scene object once."""
++    if len(seen) >= 100:
++        return
++    matches = [
++        ob for ob in collection.objects
++        if ob.name in context.scene.objects
++        and context.scene.fork_unified_search.casefold() in ob.name.casefold()
++        and (context.scene.fork_unified_role == "ALL"
++             or ob.get("fork_scene_role") == context.scene.fork_unified_role)
++    ]
++    children = sorted(collection.children, key=lambda child: child.name.casefold())
++    visible_children = [
++        child for child in children
++        if _collection_has_matches(context, child)
++    ]
++    if not matches and not visible_children:
++        return
++    box = layout.box()
++    box.label(text=("  " * depth) + collection.name, icon="OUTLINER_COLLECTION")
++    for ob in sorted(matches, key=lambda item: item.name.casefold()):
++        if len(seen) >= 100:
++            break
++        pointer = ob.as_pointer()
++        if pointer in seen:
++            continue
++        seen.add(pointer)
++        row = box.row(align=True)
++        op = row.operator("fork.unified_object_select", text="",
++                          icon="CHECKBOX_HLT" if ob.select_get() else "CHECKBOX_DEHLT")
++        op.name = ob.name
++        op.extend = True
++        row.label(text=("  " * depth) + ob.name,
++                  icon="OUTLINER_OB_MESH" if ob.type == "MESH" else "OBJECT_DATA")
++        hide = row.operator("fork.unified_visibility", text="",
++                            icon="HIDE_ON" if ob.hide_get() else "HIDE_OFF")
++        hide.name = ob.name
++        hide.hidden = not ob.hide_get()
++    for child in visible_children:
++        _draw_collection_tree(box, context, child, seen, depth + 1)
++
++def _collection_has_matches(context, collection):
++    query = context.scene.fork_unified_search.casefold()
++    role = context.scene.fork_unified_role
++    for ob in collection.objects:
++        if (ob.name in context.scene.objects and query in ob.name.casefold()
++                and (role == "ALL" or ob.get("fork_scene_role") == role)):
++            return True
++    return any(_collection_has_matches(context, child) for child in collection.children)
++
++class FORK_OT_unified_object_select(Operator):
++    bl_idname = "fork.unified_object_select"
++    bl_label = "Select Hierarchy Object"
++    bl_options = {"INTERNAL"}
++    name: StringProperty()
++    extend: BoolProperty(default=False)
++    def execute(self, context):
++        ob = context.scene.objects.get(self.name)
++        if ob is None or ob.name not in context.view_layer.objects:
++            self.report({"ERROR"}, "Object is no longer in this view layer")
++            return {"CANCELLED"}
++        if ob.hide_select or ob.hide_get():
++            self.report({"ERROR"}, "Object is hidden or selection-locked")
++            return {"CANCELLED"}
++        if context.object and context.object.mode != "OBJECT":
++            self.report({"ERROR"}, "Return to Object Mode before changing hierarchy selection")
++            return {"CANCELLED"}
++        if not self.extend:
++            for current in context.selected_objects:
++                current.select_set(False)
++            ob.select_set(True)
++        else:
++            ob.select_set(not ob.select_get())
++        if ob.select_get():
++            context.view_layer.objects.active = ob
++        elif context.view_layer.objects.active == ob:
++            context.view_layer.objects.active = next(iter(context.selected_objects), None)
++        return {"FINISHED"}
++
++class FORK_OT_unified_sequence_select(Operator):
++    bl_idname = "fork.unified_sequence_select"
++    bl_label = "Select Timeline Element"
++    bl_options = {"INTERNAL"}
++    kind: EnumProperty(items=[("SHOT", "Shot", ""), ("EVENT", "Event", ""), ("STRIP", "Strip", "")])
++    name: StringProperty()
++    extend: BoolProperty(default=False)
++    def execute(self, context):
++        sc = context.scene
++        if self.kind in {"SHOT", "EVENT"}:
++            item = sc.timeline_markers.get(self.name)
++            if item is None:
++                self.report({"ERROR"}, "Timeline marker no longer exists")
++                return {"CANCELLED"}
++            if not self.extend:
++                for marker in sc.timeline_markers:
++                    marker.select = False
++            item.select = not item.select if self.extend else True
++            sc.frame_set(item.frame)
++        else:
++            ed = sc.sequence_editor
++            item = ed.sequences_all.get(self.name) if ed else None
++            if item is None:
++                self.report({"ERROR"}, "Sequence strip no longer exists")
++                return {"CANCELLED"}
++            if not self.extend:
++                for strip in ed.sequences_all:
++                    strip.select = False
++            item.select = not item.select if self.extend else True
++            ed.active_strip = item
++            sc.frame_set(item.frame_final_start)
++        return {"FINISHED"}
++
++class FORK_PT_unified_hierarchy(Panel):
++    bl_space_type = "VIEW_3D"
++    bl_region_type = "TOOLS"
++    bl_category = "Hierarchy"
++    bl_label = "Scene + Sequence"
++    bl_order = -1000
++    @classmethod
++    def poll(cls, context):
++        return _in_scope(context)
++    def draw(self, context):
++        layout = self.layout
++        sc = context.scene
++        layout.prop(sc, "fork_unified_search", text="", icon="VIEWZOOM")
++        layout.prop(sc, "fork_unified_role", text="Role")
++        layout.operator("fork.scene_role", text="Group Selected by Role", icon="OUTLINER_COLLECTION")
++        box = layout.box()
++        box.label(text="Objects", icon="OBJECT_DATA")
++        objects = _scene_objects(context)
++        for ob in objects[:100]:
++            row = box.row(align=True)
++            op = row.operator("fork.unified_object_select", text="", icon="CHECKBOX_HLT" if ob.select_get() else "CHECKBOX_DEHLT")
++            op.name = ob.name
++            op.extend = True
++            row.label(text=ob.name, icon="OUTLINER_OB_MESH" if ob.type == "MESH" else "OBJECT_DATA")
++        if len(objects) > 100:
++            box.label(text="First 100; narrow search")
++        if not objects:
++            box.label(text="No matching objects")
++        seq = layout.box()
++        seq.label(text="Timeline", icon="TIME")
++        for kind, name, frame, item in _sequence_items(context)[:100]:
++            row = seq.row(align=True)
++            selected = bool(item.select)
++            op = row.operator("fork.unified_sequence_select", text="", icon="CHECKBOX_HLT" if selected else "CHECKBOX_DEHLT")
++            op.kind = kind
++            op.name = name
++            op.extend = True
++            icon = "CAMERA_DATA" if kind == "SHOT" else ("SOUND" if getattr(item, "type", "") == "SOUND" else "SEQ_STRIP")
++            row.label(text=f"{frame}: {name}", icon=icon)
++        layout.separator()
++        layout.label(text="Native Asset Browser placement", icon="ASSET_MANAGER")
++        layout.label(text="Drag assets onto the 3D Viewport.")
++        if hasattr(bpy.ops.fork, "asset_browser"):
++            layout.operator("fork.asset_browser", text="Open Asset Browser", icon="ASSET_MANAGER")
++
++classes = (FORK_OT_unified_object_select, FORK_OT_unified_sequence_select, FORK_PT_unified_hierarchy)
++
++def register():
++    if getattr(bpy, "_fork_unified_hierarchy_registered", False):
++        return
++    bpy.types.Scene.fork_unified_search = StringProperty(name="Hierarchy search", options={"TEXTEDIT_UPDATE"})
++    bpy.types.Scene.fork_unified_role = EnumProperty(
++        name="Role",
++        items=[("ALL", "All roles", "Show all scene objects")] +
++              [(role, role, "Explicit role") for role in (
++                  "Characters", "Armatures", "Body Meshes", "Facial Meshes",
++                  "Cameras", "Objects", "Lights", "Environments", "Animation Objects")])
++    for cls in classes:
++        bpy.utils.register_class(cls)
++    bpy._fork_unified_hierarchy_registered = True
++
++register()

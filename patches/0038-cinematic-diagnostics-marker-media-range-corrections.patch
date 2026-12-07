@@ -1,0 +1,33 @@
+diff --git a/scripts/startup/fork_diagnostic_fixes.py b/scripts/startup/fork_diagnostic_fixes.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_diagnostic_fixes.py
+@@ -0,0 +1,28 @@
++"""Narrow cinematic diagnostics to real shots and known native file dependencies."""
++import bpy
++import fork_features as features
++from fork_dependencies import _scan
++
++def _cinematic_diagnostics():
++    scene=bpy.context.scene;issues=[]
++    if scene.camera is None:issues.append('Missing camera: scene has no active camera')
++    for marker in scene.timeline_markers:
++        if marker.get('fork_shot',False) and marker.camera is None:
++            issues.append("Missing shot assignment: shot '%s' (frame %d) has no camera"%(marker.name,marker.frame))
++        elif marker.camera is not None and marker.camera.name not in scene.objects:
++            issues.append("Missing shot camera: marker '%s' frame %d camera is outside this scene"%(marker.name,marker.frame))
++    for kind,name,status,path,note in _scan(scene):
++        if status=='MISSING':issues.append('Missing file: %s %s (%s)'%(kind,name,path))
++        elif status=='UNVERIFIED':issues.append('Unverified dependency: %s %s (%s)'%(kind,name,note))
++    if scene.sequence_editor:
++        for strip in scene.sequence_editor.sequences_all:
++            if strip.type=='SOUND' and strip.sound is None:issues.append("Missing audio: sound strip '%s' has no sound datablock"%strip.name)
++            # VSE end is exclusive. A strip ending at frame_end+1 is valid.
++            if strip.frame_final_end>scene.frame_end+1:
++                issues.append("Sequence range: strip '%s' frame %d extends past scene end %d"%(strip.name,int(strip.frame_final_end-1),scene.frame_end))
++    issues.extend(features._animation_reference_issues())
++    return issues
++
++def register():
++    features._cinematic_diagnostics=_cinematic_diagnostics
++register()

@@ -1,0 +1,89 @@
+--- a/scripts/startup/fork_action_library.py
++++ b/scripts/startup/fork_action_library.py
+@@ -1,9 +1,9 @@
+ """Native .blend action libraries shared by both workspaces.
+ This copies actions, not rigs or automatic retargeting.
+ """
+-import bpy,os
+-from bpy.types import Operator,Menu
+-from bpy.props import StringProperty,EnumProperty
++import bpy,os,json,tempfile,shutil,re
++from bpy.types import Operator,Menu,PropertyGroup,UIList
++from bpy.props import StringProperty,EnumProperty,BoolProperty,CollectionProperty,IntProperty
+ from bpy_extras.io_utils import ImportHelper,ExportHelper
+ 
+ def _active_action(context,target):
+@@ -56,11 +56,64 @@
+         self.report({'INFO'},str(len(actions))+' actions imported. Choose an action in the Inspector; match bone/property names.')
+         return {'FINISHED'}
+ 
++def _batch_export(actions,directory):
++    actions=list(actions);directory=os.path.realpath(bpy.path.abspath(directory))
++    if not os.path.isdir(directory):raise ValueError('Choose an existing output folder')
++    if not 1<=len(actions)<=200 or len(set(actions))!=len(actions):raise ValueError('Choose 1-200 distinct native Actions')
++    if any(not action or action.library or action.override_library for action in actions):raise ValueError('Use local editable Action copies')
++    folder=tempfile.mkdtemp(prefix='animation-library-',dir=directory);manifest=[]
++    try:
++        for index,action in enumerate(actions,1):
++            safe=re.sub(r'[^A-Za-z0-9._-]+','_',action.name).strip('._')[:60] or 'Action'
++            filename='%03d_%s.blend'%(index,safe)
++            _export_action(action,os.path.join(folder,filename))
++            manifest.append({'action':action.name,'file':filename})
++        with open(os.path.join(folder,'manifest.json'),'x',encoding='utf8') as f:json.dump(manifest,f,ensure_ascii=False,indent=2)
++    except Exception:
++        shutil.rmtree(folder,ignore_errors=True);raise
++    return folder,manifest
++
++class FORK_PG_batch_action(PropertyGroup):
++    action_name:StringProperty();selected:BoolProperty(default=False)
++
++class FORK_UL_batch_actions(UIList):
++    def draw_item(self,context,layout,data,item,icon,active_data,active_propname,index):
++        layout.prop(item,'selected',text=item.action_name)
++
++class FORK_OT_action_batch_export(Operator):
++    bl_idname='fork.action_batch_export';bl_label='Batch Export Native Action Libraries'
++    directory:StringProperty(name='Output folder',subtype='DIR_PATH')
++    items:CollectionProperty(type=FORK_PG_batch_action)
++    active_index:IntProperty(default=0)
++    def invoke(self,context,event):
++        local=sorted((a for a in bpy.data.actions if not a.library and not a.override_library),key=lambda a:a.name.casefold())
++        if len(local)>200:self.report({'ERROR'},'Use a project copy with at most 200 local Actions');return {'CANCELLED'}
++        self.items.clear()
++        for action in local:
++            item=self.items.add();item.action_name=action.name
++        return context.window_manager.invoke_props_dialog(self,width=520)
++    def draw(self,context):
++        self.layout.prop(self,'directory')
++        self.layout.label(text='Choose Actions. One native .blend library per Action.')
++        self.layout.template_list('FORK_UL_batch_actions','',self,'items',self,'active_index',rows=6)
++        self.layout.label(text='New unique folder, existing files never replaced.')
++        self.layout.label(text='No rig, media, retargeting or game-format conversion.')
++    def execute(self,context):
++        try:
++            names=[i.action_name for i in self.items if i.selected]
++            actions=[next((a for a in bpy.data.actions if a.name==n and not a.library and not a.override_library),None) for n in names]
++            folder,manifest=_batch_export(actions,self.directory)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        context.scene['fork_last_action_batch_folder']=folder
++        self.report({'INFO'},str(len(manifest))+' Action libraries: '+folder)
++        return {'FINISHED'}
++
+ class FORK_MT_action_library(Menu):
+     bl_label='Shared Action Libraries'
+     def draw(self,context):
+         self.layout.operator('fork.action_library_export',icon='EXPORT')
+         self.layout.operator('fork.action_library_import',icon='IMPORT')
++        self.layout.operator('fork.action_batch_export',icon='EXPORT')
+         self.layout.label(text='Native actions shared across workspaces.')
+         self.layout.label(text='Bone/property names must match. No retargeting.')
+ 
+@@ -71,7 +124,7 @@
+ 
+ def register():
+     if getattr(bpy,'_fork_action_library_registered',False):return
+-    for cls in (FORK_OT_action_library_export,FORK_OT_action_library_import,FORK_MT_action_library):bpy.utils.register_class(cls)
++    for cls in (FORK_PG_batch_action,FORK_UL_batch_actions,FORK_OT_action_batch_export,FORK_OT_action_library_export,FORK_OT_action_library_import,FORK_MT_action_library):bpy.utils.register_class(cls)
+     bpy.app.timers.register(_install,first_interval=.1)
+     bpy._fork_action_library_registered=True
+ register()

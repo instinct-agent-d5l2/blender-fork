@@ -1,0 +1,15 @@
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index a2e43a9..d48213c 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -80,6 +80,10 @@ class TOPBAR_HT_upper_bar(Header):
+         window = context.window
+         screen = context.screen
+ 
++        # FORK: application identity in the header (wireframe strip, brief 3).
++        layout.label(text="BLENDER")
++        layout.separator()
++
+         TOPBAR_MT_editor_menus.draw_collapsible(context, layout)
+ 
+         layout.separator()

@@ -1,0 +1,13 @@
+diff --git a/source/blender/windowmanager/intern/wm_window.cc b/source/blender/windowmanager/intern/wm_window.cc
+index 00cce6e..fe8f644 100644
+--- a/source/blender/windowmanager/intern/wm_window.cc
++++ b/source/blender/windowmanager/intern/wm_window.cc
+@@ -527,6 +527,8 @@ void wm_window_title(wmWindowManager *wm, wmWindow *win)
+ 
+   str += " - Blender ";
+   str += BKE_blender_version_string();
++  /* FORK: identify the Animation/Cinematics fork in the window title (brief). */
++  str += " [Animation/Cinematics Fork]";
+ 
+   GHOST_SetTitle(handle, str.c_str());
+ 

@@ -1,0 +1,199 @@
+diff --git a/scripts/startup/fork_assets.py b/scripts/startup/fork_assets.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_assets.py
+@@ -0,0 +1,194 @@
++"""Shared native asset data with local search/tags. Native browser stays available."""
++import bpy,os
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,EnumProperty,BoolProperty
++from bpy_extras.io_utils import ExportHelper
++
++KINDS={'OBJECT':'objects','MATERIAL':'materials','ACTION':'actions','COLLECTION':'collections','WORLD':'worlds','NODETREE':'node_groups'}
++
++def _all():
++    for kind,collection in KINDS.items():
++        for item in getattr(bpy.data,collection):
++            if item.asset_data:yield kind,item
++
++def _find(kind,name):
++    if kind not in KINDS:raise ValueError('Unsupported native asset kind')
++    item=getattr(bpy.data,KINDS[kind]).get(name)
++    if item is None:raise ValueError('Asset data not found')
++    return item
++
++def _current(context,kind):
++    ob=context.object
++    if kind=='OBJECT':item=ob
++    elif kind=='MATERIAL':item=ob.active_material if ob else None
++    elif kind=='ACTION':item=ob.animation_data.action if ob and ob.animation_data else None
++    elif kind=='WORLD':item=context.scene.world
++    elif kind=='COLLECTION':item=context.collection
++    else:item=None
++    if item is None:raise ValueError('No active '+kind.lower()+' to mark')
++    return item
++
++def _mark(item,category,tags):
++    if item.library:raise ValueError('Linked data is read-only; make a local copy first')
++    item.asset_mark();item.use_fake_user=True
++    # Categories are explicit native tags, not a fabricated catalog ID.
++    for tag in list(item.asset_data.tags):
++        if tag.name.startswith('category:'):item.asset_data.tags.remove(tag)
++    if category.strip():item.asset_data.tags.new('category:'+category.strip(),skip_if_exists=True)
++    for name in tags.split(','):
++        if name.strip():item.asset_data.tags.new(name.strip(),skip_if_exists=True)
++    return item
++
++def _matches(item,query,category,favourites):
++    tags=[t.name for t in item.asset_data.tags]
++    if favourites and 'favourite' not in tags:return False
++    if category and not any(t.casefold()=='category:'+category.casefold() for t in tags):return False
++    return query.casefold() in (' '.join([item.name,item.asset_data.description]+tags)).casefold()
++
++class FORK_OT_asset_mark(Operator):
++    bl_idname='fork.asset_mark';bl_label='Mark Active Data as Shared Asset';bl_options={'REGISTER','UNDO'}
++    kind:EnumProperty(name='Source',items=[(k,k.title(),'Native '+k.lower()+' asset') for k in ('OBJECT','MATERIAL','ACTION','COLLECTION','WORLD')])
++    category:StringProperty(name='Category tag')
++    tags:StringProperty(name='Tags (comma separated)')
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=440)
++    def draw(self,context):
++        for key in ('kind','category','tags'):self.layout.prop(self,key)
++        self.layout.label(text='Native asset metadata in the current project.')
++        self.layout.label(text='Save the project to keep these changes.')
++    def execute(self,context):
++        try:_mark(_current(context,self.kind),self.category,self.tags)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_asset_favourite(Operator):
++    bl_idname='fork.asset_favourite';bl_label='Toggle Asset Favourite';bl_options={'REGISTER','UNDO'}
++    kind:StringProperty();name:StringProperty()
++    def execute(self,context):
++        try:
++            item=_find(self.kind,self.name)
++            if item.library:raise ValueError('Linked asset is read-only')
++            if not item.asset_data:raise ValueError('Data is not marked as an asset')
++            tag=item.asset_data.tags.get('favourite')
++            if tag:item.asset_data.tags.remove(tag)
++            else:item.asset_data.tags.new('favourite')
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_asset_select(Operator):
++    bl_idname='fork.asset_select';bl_label='Select Asset Object'
++    name:StringProperty()
++    def execute(self,context):
++        ob=bpy.data.objects.get(self.name)
++        if not ob or ob.name not in context.view_layer.objects:self.report({'ERROR'},'Object is not in this view layer');return {'CANCELLED'}
++        if context.object and context.object.mode!='OBJECT':self.report({'ERROR'},'Return to Object Mode before selecting another object');return {'CANCELLED'}
++        for obj in context.selected_objects:obj.select_set(False)
++        ob.select_set(True);context.view_layer.objects.active=ob
++        return {'FINISHED'}
++
++class FORK_OT_asset_export(Operator,ExportHelper):
++    bl_idname='fork.asset_export';bl_label='Export Native Asset Library'
++    filename_ext='.blend';filter_glob:StringProperty(default='*.blend',options={'HIDDEN'})
++    def execute(self,context):
++        path=os.path.realpath(self.filepath)
++        if bpy.data.filepath and os.path.normcase(path)==os.path.normcase(os.path.realpath(bpy.data.filepath)):
++            self.report({'ERROR'},'Choose a separate library, not this project');return {'CANCELLED'}
++        assets={item for kind,item in _all() if item.library is None}
++        if not assets:self.report({'ERROR'},'No local marked assets');return {'CANCELLED'}
++        try:bpy.data.libraries.write(path,assets,fake_user=True,compress=True)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Native library written. External media is not automatically packed.')
++        return {'FINISHED'}
++
++class FORK_OT_asset_preview(Operator):
++    bl_idname='fork.asset_preview';bl_label='Generate Native Asset Preview'
++    bl_description='Ask Blender to generate the actual selected asset thumbnail; may take a moment'
++    kind:StringProperty();name:StringProperty()
++    def execute(self,context):
++        try:
++            item=_find(self.kind,self.name)
++            if not item.asset_data:raise ValueError('Data is not a native asset')
++            if item.library:raise ValueError('Linked asset is read-only')
++            item.asset_generate_preview()
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Native preview generation requested; save the project after it finishes')
++        return {'FINISHED'}
++
++class FORK_OT_asset_browser(Operator):
++    bl_idname='fork.asset_browser';bl_label='Open Native Asset Browser'
++    bl_description='Use the timeline area for the native browser. Return with Animation Timeline in its header'
++    def execute(self,context):
++        areas=[x for x in context.window.screen.areas if x.type in {'DOPESHEET_EDITOR','GRAPH_EDITOR','NLA_EDITOR','SEQUENCE_EDITOR'}]
++        if not areas:self.report({'ERROR'},'No animation timeline area in this workspace');return {'CANCELLED'}
++        area=min(areas,key=lambda x:x.y)
++        area.type='FILE_BROWSER';area.ui_type='ASSETS'
++        def local():
++            try:
++                if area.type!='FILE_BROWSER' or area.ui_type!='ASSETS':return None
++                if area.spaces.active.params is None:return .1
++                area.spaces.active.params.asset_library_reference='LOCAL';area.tag_redraw()
++            except ReferenceError:pass
++            return None
++        bpy.app.timers.register(local,first_interval=.1)
++        return {'FINISHED'}
++
++class FORK_OT_asset_browser_return(Operator):
++    bl_idname='fork.asset_browser_return';bl_label='Animation Timeline'
++    def execute(self,context):
++        if not context.area or context.area.type!='FILE_BROWSER':return {'CANCELLED'}
++        if context.workspace.name.startswith('Cinematics'):
++            context.area.type='SEQUENCE_EDITOR';context.area.spaces.active.view_type='SEQUENCER'
++        else:
++            context.area.type='DOPESHEET_EDITOR';context.area.spaces.active.mode='DOPESHEET'
++        return {'FINISHED'}
++
++def _browser_header(self,context):
++    if context.area.ui_type=='ASSETS' and context.workspace.name.startswith(('Animation','Cinematics')):
++        self.layout.operator('fork.asset_browser_return',icon='TIME')
++def _install_browser_header():
++    if not hasattr(bpy.types,'FILEBROWSER_HT_header'):return .1
++    bpy.types.FILEBROWSER_HT_header.append(_browser_header);return None
++
++class FORK_PT_assets(Panel):
++    bl_space_type='PROPERTIES';bl_region_type='WINDOW';bl_context='scene';bl_label='Shared Project Assets';bl_order=-900
++    def draw(self,context):
++        col=self.layout;sc=context.scene
++        col.label(text='Native assets in this project.')
++        col.prop(sc,'fork_asset_search',text='',icon='VIEWZOOM')
++        col.label(text='Category tag')
++        col.prop(sc,'fork_asset_category',text='')
++        col.prop(sc,'fork_asset_favourites',text='Favourites only')
++        col.operator('fork.asset_mark',text='Mark Active Asset',icon='ASSET_MANAGER')
++        col.operator('fork.asset_export',icon='EXPORT')
++        col.operator('fork.asset_browser',icon='ASSET_MANAGER')
++        count=0
++        for kind,item in sorted(_all(),key=lambda pair:pair[1].name.casefold()):
++            if not _matches(item,sc.fork_asset_search,sc.fork_asset_category,sc.fork_asset_favourites):continue
++            count+=1
++            if count>30:continue
++            box=col.box();row=box.row(align=True)
++            if kind=='OBJECT':op=row.operator('fork.asset_select',text=item.name);op.name=item.name
++            else:row.label(text=item.name)
++            op=row.operator('fork.asset_favourite',text='',icon='SOLO_ON' if item.asset_data.tags.get('favourite') else 'SOLO_OFF');op.kind=kind;op.name=item.name
++            box.label(text=kind.title())
++            if kind in {'OBJECT','MATERIAL','WORLD','COLLECTION'} and hasattr(bpy.types,'FORK_OT_replace_native_asset'):
++                op=box.operator('fork.replace_native_asset',text='Replace Selected Data',icon='FILE_REFRESH');op.kind=kind;op.name=item.name
++            op=box.operator('fork.asset_preview',text='Generate Preview',icon='IMAGE_DATA');op.kind=kind;op.name=item.name
++            tags=', '.join(t.name for t in item.asset_data.tags)
++            if tags:
++                import textwrap
++                for line in textwrap.wrap(tags,width=26):box.label(text=line)
++        if count==0:col.label(text='No matching native assets')
++        if count>30:col.label(text='Showing first 30. Narrow the search.')
++        col.label(text='Previews in Asset Browser.')
++        col.label(text='No rig remapping.')
++
++classes=(FORK_OT_asset_mark,FORK_OT_asset_favourite,FORK_OT_asset_select,FORK_OT_asset_export,FORK_OT_asset_preview,FORK_OT_asset_browser,FORK_OT_asset_browser_return,FORK_PT_assets)
++def register():
++    if getattr(bpy,'_fork_assets_registered',False):return
++    bpy.types.Scene.fork_asset_search=StringProperty(name='Search assets',options={'TEXTEDIT_UPDATE'})
++    bpy.types.Scene.fork_asset_category=StringProperty(name='Category tag',options={'TEXTEDIT_UPDATE'})
++    bpy.types.Scene.fork_asset_favourites=BoolProperty(name='Favourites only')
++    for cls in classes:bpy.utils.register_class(cls)
++    bpy.app.timers.register(_install_browser_header,first_interval=.1)
++    bpy._fork_assets_registered=True
++register()

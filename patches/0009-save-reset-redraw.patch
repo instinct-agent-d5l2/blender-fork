@@ -1,0 +1,12 @@
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index 992cb6d..79a014c 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -25,6 +25,7 @@ def _fork_save_reset():
+     global _FORK_SAVE_STATE
+     if _FORK_SAVE_STATE == 'SAVED':
+         _FORK_SAVE_STATE = 'IDLE'
++        _fork_force_redraw()
+     return None
+ 
+ 

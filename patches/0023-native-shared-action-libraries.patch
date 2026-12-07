@@ -1,0 +1,82 @@
+diff --git a/scripts/startup/fork_action_library.py b/scripts/startup/fork_action_library.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_action_library.py
+@@ -0,0 +1,77 @@
++"""Native .blend action libraries shared by both workspaces.
++This copies actions, not rigs or automatic retargeting.
++"""
++import bpy,os
++from bpy.types import Operator,Menu
++from bpy.props import StringProperty,EnumProperty
++from bpy_extras.io_utils import ImportHelper,ExportHelper
++
++def _active_action(context,target):
++    ob=context.object
++    owner=ob.data.shape_keys if ob and target=='SHAPE' and ob.type=='MESH' else (ob if target=='OBJECT' else None)
++    data=owner.animation_data if owner else None
++    action=data.action if data else None
++    if not action:raise ValueError('No active '+('shape-key' if target=='SHAPE' else 'object/rig')+' action on the selected object')
++    return action
++
++def _export_action(action,path):
++    if bpy.data.filepath and os.path.normcase(os.path.realpath(path))==os.path.normcase(os.path.realpath(bpy.data.filepath)):
++        raise ValueError('Choose a separate action library, not the current project')
++    # Export the native Action only; never objects/scenes/rig copies.
++    bpy.data.libraries.write(path,{action},fake_user=True,compress=True)
++
++def _import_actions(path):
++    before_objects={o.as_pointer() for o in bpy.data.objects};before_scenes={s.as_pointer() for s in bpy.data.scenes}
++    with bpy.data.libraries.load(path,link=False) as (source,dest):
++        if not source.actions:raise ValueError('This library contains no animation actions')
++        dest.actions=list(source.actions)
++    actions=[a for a in dest.actions if a]
++    if before_objects!={o.as_pointer() for o in bpy.data.objects} or before_scenes!={s.as_pointer() for s in bpy.data.scenes}:
++        raise RuntimeError('Unexpected scene or object data in action import')
++    for a in actions:a.use_fake_user=True
++    return actions
++
++class FORK_OT_action_library_export(Operator,ExportHelper):
++    bl_idname='fork.action_library_export';bl_label='Export Active Action Library'
++    bl_description='Write the selected object/rig or shape-key Action as a native .blend library'
++    filename_ext='.blend'
++    filter_glob:StringProperty(default='*.blend',options={'HIDDEN'})
++    target:EnumProperty(name='Action source',items=[('OBJECT','Object or Rig','Selected object action, including pose-bone curves'),('SHAPE','Shape Keys','Selected mesh shape-key action')])
++    def draw(self,context):
++        self.layout.prop(self,'target')
++        self.layout.label(text='Action only. No rig or automatic retargeting.')
++    def execute(self,context):
++        try:_export_action(_active_action(context,self.target),self.filepath)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Native action library saved');return {'FINISHED'}
++
++class FORK_OT_action_library_import(Operator,ImportHelper):
++    bl_idname='fork.action_library_import';bl_label='Import Action Library Copies'
++    bl_description='Copy actions into this project. Choose one using the Inspector action picker; no rig is replaced'
++    filename_ext='.blend'
++    filter_glob:StringProperty(default='*.blend',options={'HIDDEN'})
++    def execute(self,context):
++        try:actions=_import_actions(self.filepath)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},str(len(actions))+' actions imported. Choose an action in the Inspector; match bone/property names.')
++        return {'FINISHED'}
++
++class FORK_MT_action_library(Menu):
++    bl_label='Shared Action Libraries'
++    def draw(self,context):
++        self.layout.operator('fork.action_library_export',icon='EXPORT')
++        self.layout.operator('fork.action_library_import',icon='IMPORT')
++        self.layout.label(text='Native actions shared across workspaces.')
++        self.layout.label(text='Bone/property names must match. No retargeting.')
++
++def _menu(self,context):self.layout.menu('FORK_MT_action_library',icon='ACTION')
++def _install():
++    if not hasattr(bpy.types,'TOPBAR_MT_file'):return .1
++    bpy.types.TOPBAR_MT_file.append(_menu);return None
++
++def register():
++    if getattr(bpy,'_fork_action_library_registered',False):return
++    for cls in (FORK_OT_action_library_export,FORK_OT_action_library_import,FORK_MT_action_library):bpy.utils.register_class(cls)
++    bpy.app.timers.register(_install,first_interval=.1)
++    bpy._fork_action_library_registered=True
++register()

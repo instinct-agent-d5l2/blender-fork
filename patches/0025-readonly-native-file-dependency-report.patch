@@ -1,0 +1,76 @@
+diff --git a/scripts/startup/fork_dependencies.py b/scripts/startup/fork_dependencies.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_dependencies.py
+@@ -0,0 +1,71 @@
++"""Read-only file dependency report. Never relinks or deletes assets."""
++import bpy,os,re,glob
++from bpy.types import Operator,Panel
++
++def _path(raw,owner=None):
++    return os.path.normpath(bpy.path.abspath(raw,library=getattr(owner,'library',None)))
++
++def _file_row(kind,name,raw,owner=None,packed=False,pattern=False):
++    if packed:return (kind,name,'PACKED',raw,'Included in project data')
++    if not raw:return (kind,name,'UNVERIFIED','','No path')
++    path=_path(raw,owner)
++    if pattern:
++        # Only supported frame/tile tokens are expanded; no claim about all frames.
++        candidate=path.replace('<UDIM>','[0-9][0-9][0-9][0-9]').replace('<UVTILE>','u*_v*')
++        candidate=re.sub(r'#+','*',candidate)
++        matches=glob.glob(candidate)
++        return (kind,name,'UNVERIFIED',path,'Pattern has '+str(len(matches))+' matching file(s); frame/tile completeness not checked')
++    return (kind,name,'FOUND' if os.path.isfile(path) else 'MISSING',path,'')
++
++def _scan(scene):
++    rows=[]
++    for lib in bpy.data.libraries:
++        rows.append(_file_row('Library',lib.name,bpy.path.abspath(lib.filepath,library=lib.parent),None,bool(getattr(lib,'packed_file',None))))
++    for image in bpy.data.images:
++        if image.source in {'GENERATED','VIEWER'}:continue
++        rows.append(_file_row('Image',image.name,image.filepath,image,bool(image.packed_file) or bool(getattr(image,'packed_files',[])),image.source in {'TILED','SEQUENCE'}))
++    for sound in bpy.data.sounds:rows.append(_file_row('Sound',sound.name,sound.filepath,sound,bool(sound.packed_file)))
++    for font in bpy.data.fonts:
++        if font.filepath in {'<builtin>','Bfont',''}:continue
++        rows.append(_file_row('Font',font.name,font.filepath,font,bool(font.packed_file)))
++    for clip in bpy.data.movieclips:rows.append(_file_row('Tracking movie',clip.name,clip.filepath,clip,False,clip.source=='SEQUENCE'))
++    for cache in bpy.data.cache_files:rows.append(_file_row('Cache',cache.name,cache.filepath,cache,False,getattr(cache,'is_sequence',False)))
++    for volume in bpy.data.volumes:rows.append(_file_row('Volume',volume.name,volume.filepath,volume,False,volume.is_sequence))
++    ed=scene.sequence_editor
++    if ed:
++        for strip in ed.sequences_all:
++            if strip.type=='MOVIE':rows.append(_file_row('Sequence movie',strip.name,strip.filepath))
++            elif strip.type=='IMAGE':
++                for element in strip.elements:
++                    rows.append(_file_row('Sequence image',strip.name,os.path.join(strip.directory,element.filename)))
++    return rows
++
++class FORK_OT_dependency_report(Operator):
++    bl_idname='fork.dependency_report';bl_label='Inspect File Dependencies'
++    bl_description='Report known image/audio/library/font/movie/cache paths without changing anything'
++    def execute(self,context):
++        try:rows=_scan(context.scene)
++        except Exception as e:self.report({'ERROR'},'Dependency scan failed: '+str(e));return {'CANCELLED'}
++        missing=[r for r in rows if r[2]=='MISSING'];uncertain=[r for r in rows if r[2]=='UNVERIFIED']
++        text=bpy.data.texts.new('File dependency report')
++        lines=['FILE DEPENDENCIES - read-only inspection','Missing: '+str(len(missing))+'; unverified patterns: '+str(len(uncertain)),
++               'Known native file references only. No add-on/script/custom-property dependencies, cache completeness, or audio sync claims.',
++               'FOUND means this exact file exists, not that its contents or licensing are valid.','']
++        for kind,name,status,path,note in sorted(rows):lines.append(status+' | '+kind+' | '+name+' | '+path+(' | '+note if note else ''))
++        text.write('\n'.join(lines))
++        self.report({'WARNING'} if missing else {'INFO'},str(len(missing))+' missing; '+str(len(uncertain))+' unverified. Text Editor: '+text.name)
++        return {'FINISHED'}
++
++class FORK_PT_dependencies(Panel):
++    bl_space_type='PROPERTIES';bl_region_type='WINDOW';bl_context='scene';bl_label='File Dependencies'
++    def draw(self,context):
++        self.layout.operator('fork.dependency_report',icon='VIEWZOOM')
++        self.layout.label(text='Read-only inspection.')
++        self.layout.label(text='Full report in Text Editor.')
++        self.layout.label(text='Patterns may need manual review.')
++
++def register():
++    if getattr(bpy,'_fork_dependencies_registered',False):return
++    for cls in (FORK_OT_dependency_report,FORK_PT_dependencies):bpy.utils.register_class(cls)
++    bpy._fork_dependencies_registered=True
++register()

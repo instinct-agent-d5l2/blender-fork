@@ -1,0 +1,124 @@
+diff --git a/scripts/startup/fork_pose_library.py b/scripts/startup/fork_pose_library.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_pose_library.py
+@@ -0,0 +1,119 @@
++"""Project-local named poses using native bone transforms. No retargeting."""
++import bpy,math
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,BoolProperty
++from mathutils import Vector,Quaternion
++
++def _bones(context):
++    if not context.object or context.object.type!='ARMATURE' or context.object.mode!='POSE':raise ValueError('Select pose bones in Pose Mode first')
++    bones=list(context.selected_pose_bones or [])
++    if not bones:raise ValueError('Select at least one pose bone')
++    return bones
++
++def _save(context,name,replace=False):
++    name=name.strip()
++    if not name:raise ValueError('Enter a pose name')
++    poses=dict(context.scene.get('fork_pose_bank',{}))
++    if name in poses and not replace:raise ValueError('Pose name already exists. Enable Replace existing pose to overwrite it')
++    pose={}
++    for bone in _bones(context):
++        pose[bone.name]={'location':list(bone.location),'scale':list(bone.scale),'rotation_mode':bone.rotation_mode,'rotation_euler':list(bone.rotation_euler),'rotation_quaternion':list(bone.rotation_quaternion),'rotation_axis_angle':list(bone.rotation_axis_angle),'quaternion':list(bone.matrix_basis.to_quaternion())}
++    poses[name]=pose;context.scene['fork_pose_bank']=poses
++    return len(pose)
++
++def _pose(context,name):
++    if not context.object or context.object.type!='ARMATURE' or context.object.mode!='POSE':raise ValueError('Select the target rig in Pose Mode')
++    data=context.scene.get('fork_pose_bank',{}).get(name)
++    if data is None:raise ValueError('Pose not found')
++    missing=[n for n in data if n not in context.object.pose.bones]
++    if missing:raise ValueError('Pose not applied. Missing bones: '+', '.join(missing[:8]))
++    return data
++
++def _apply(context,name):
++    data=_pose(context,name)
++    for n,values in data.items():
++        bone=context.object.pose.bones[n]
++        bone.rotation_mode=values['rotation_mode']
++        for prop in ('location','scale','rotation_euler','rotation_quaternion','rotation_axis_angle'):setattr(bone,prop,values[prop])
++    context.view_layer.update()
++    return len(data)
++
++def _compare(context,name):
++    data=_pose(context,name);rows=[]
++    for n,v in data.items():
++        bone=context.object.pose.bones[n]
++        distance=(bone.location-Vector(v['location'])).length
++        angle=math.degrees(bone.matrix_basis.to_quaternion().rotation_difference(Quaternion(v['quaternion'])).angle)
++        scale=(bone.scale-Vector(v['scale'])).length
++        rows.append((n,distance,angle,scale))
++    return rows
++
++class FORK_OT_pose_save(Operator):
++    bl_idname='fork.pose_save';bl_label='Save Selected Bones as Pose'
++    name:StringProperty(name='Pose name')
++    replace:BoolProperty(name='Replace existing pose',default=False)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=420)
++    def draw(self,context):
++        self.layout.prop(self,'name');self.layout.prop(self,'replace')
++        self.layout.label(text='Selected bones, this project, matching names only.')
++    def execute(self,context):
++        try:n=_save(context,self.name,self.replace)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Saved '+str(n)+' bones in project pose library');return {'FINISHED'}
++
++class FORK_OT_pose_apply(Operator):
++    bl_idname='fork.pose_apply';bl_label='Apply Pose';bl_options={'REGISTER','UNDO'}
++    name:StringProperty()
++    def execute(self,context):
++        try:n=_apply(context,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Applied '+str(n)+' bone transforms. Keys are not inserted automatically');return {'FINISHED'}
++
++class FORK_OT_pose_compare(Operator):
++    bl_idname='fork.pose_compare';bl_label='Compare to Pose'
++    name:StringProperty()
++    def execute(self,context):
++        try:rows=_compare(context,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        text=bpy.data.texts.get('Pose comparison') or bpy.data.texts.new('Pose comparison');text.clear()
++        lines=['Pose comparison: '+self.name,'Local transform deltas only. Not evaluated constraint/world-space comparison.']
++        lines += ['%s: location %.6f, rotation %.3f degrees, scale %.6f'%r for r in rows]
++        text.write('\n'.join(lines))
++        def draw(menu,ctx):
++            for line in lines[:18]:menu.layout.label(text=line)
++        context.window_manager.popup_menu(draw,title='Pose comparison',icon='BONE_DATA')
++        self.report({'INFO'},'Full comparison in Text Editor: Pose comparison');return {'FINISHED'}
++
++class FORK_OT_pose_mirror(Operator):
++    bl_idname='fork.pose_mirror';bl_label='Mirror Selected Pose';bl_options={'REGISTER','UNDO'}
++    bl_description='Use Blender native flipped pose paste. Matching .L/.R bone names required'
++    def execute(self,context):
++        try:_bones(context)
++        except ValueError as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        bpy.ops.pose.copy();return bpy.ops.pose.paste(flipped=True,selected_mask=False)
++
++class FORK_PT_pose_library(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Project Pose Library'
++    @classmethod
++    def poll(cls,context):return context.object is not None and context.object.type=='ARMATURE'
++    def draw(self,context):
++        col=self.layout
++        col.label(text='Project-local. Matching bone names.')
++        col.prop(context.scene,'fork_pose_search',text='',icon='VIEWZOOM')
++        col.operator('fork.pose_save',icon='ADD')
++        col.operator('fork.pose_mirror',icon='MOD_MIRROR')
++        query=context.scene.fork_pose_search.casefold()
++        names=sorted(n for n in context.scene.get('fork_pose_bank',{}) if query in n.casefold())
++        if not names:col.label(text='No matching saved poses')
++        for n in names:
++            box=col.box();box.label(text=n);row=box.row(align=True)
++            op=row.operator('fork.pose_apply',text='Apply');op.name=n
++            op=row.operator('fork.pose_compare',text='Compare');op.name=n
++
++classes=(FORK_OT_pose_save,FORK_OT_pose_apply,FORK_OT_pose_compare,FORK_OT_pose_mirror,FORK_PT_pose_library)
++def register():
++    if getattr(bpy,'_fork_pose_library_registered',False):return
++    bpy.types.Scene.fork_pose_search=StringProperty(name='Search project poses',options={'TEXTEDIT_UPDATE'})
++    for cls in classes:bpy.utils.register_class(cls)
++    bpy._fork_pose_library_registered=True
++register()

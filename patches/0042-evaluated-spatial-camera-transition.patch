@@ -1,0 +1,120 @@
+diff --git a/scripts/startup/fork_camera_transition.py b/scripts/startup/fork_camera_transition.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_camera_transition.py
+@@ -0,0 +1,115 @@
++"""Baked spatial camera transitions, not image dissolves.
++References: Blender marker camera switching and mathutils quaternion.slerp.
++https://www.francescomilanese.com/tutorials-en-all/tut-111-en-b3d-marker-active-camera-switch.html
++https://docs.blender.org/api/current/mathutils.html
++"""
++import bpy,math
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,IntProperty
++
++FIELDS=('lens','ortho_scale','clip_start','clip_end')
++DOF=('focus_distance','aperture_fstop')
++FIXED=('type','sensor_fit','sensor_width','sensor_height','shift_x','shift_y','panorama_type')
++
++def _camera_sample(ob,dg):
++    e=ob.evaluated_get(dg);m=e.matrix_world.copy();p,q,s=m.decompose()
++    if any(abs(v-1)>1e-5 for v in s):raise ValueError('Scaled or reflected cameras are unsupported')
++    for i in range(3):
++        for j in range(i):
++            if abs(m.col[i].to_3d().dot(m.col[j].to_3d()))>1e-5:raise ValueError('Sheared camera transforms are unsupported')
++    d=e.data
++    if d.type not in {'PERSP','ORTHO'} or d.dof.focus_object:raise ValueError('Use perspective/orthographic cameras without focus objects')
++    values={k:getattr(d,k) for k in FIELDS}
++    values.update({'dof.'+k:getattr(d.dof,k) for k in DOF})
++    if not all(math.isfinite(v) for v in (*p,*q,*values.values())):raise ValueError('Non-finite camera sample')
++    fixed=tuple(getattr(d,k,None) for k in FIXED)+(d.dof.use_dof,d.dof.aperture_blades,d.dof.aperture_rotation,d.dof.aperture_ratio)
++    return p,q,values,fixed
++
++def bake(context,source,target,start,end):
++    sc=context.scene
++    if source==target or any(o is None or o.type!='CAMERA' or o.name not in sc.objects for o in (source,target)):raise ValueError('Choose two different cameras in this scene')
++    if end<=start or end-start>500:raise ValueError('Choose 2 to 501 ordered integer frames')
++    if any(m.camera and start<=m.frame<=end+1 for m in sc.timeline_markers):raise ValueError('A camera marker already occupies this transition range or its next frame')
++    old_frame,old_sub,old_camera=sc.frame_current,sc.frame_subframe,sc.camera
++    samples=[];fixed=None;preroll=None
++    try:
++        if not any(m.camera and m.frame<start for m in sc.timeline_markers):
++            sc.frame_set(start-1);preroll=sc.camera or source
++        for frame in range(start,end+1):
++            sc.frame_set(frame);dg=context.evaluated_depsgraph_get()
++            a=_camera_sample(source,dg);b=_camera_sample(target,dg)
++            if fixed is None:fixed=a[3]
++            if a[3]!=fixed or b[3]!=fixed:raise ValueError('Camera projection, sensor, shift and aperture shape must match and stay fixed')
++            t=(frame-start)/(end-start)
++            q=a[1].slerp(b[1],t)
++            if samples:q.make_compatible(samples[-1][2])
++            samples.append((frame,a[0].lerp(b[0],t),q,{k:a[2][k]*(1-t)+b[2][k]*t for k in a[2]}))
++    finally:
++        sc.frame_set(old_frame,subframe=old_sub);sc.camera=old_camera
++    ob=None;data=None;created_markers=[]
++    try:
++        data=source.data.copy();data.animation_data_clear();data.dof.focus_object=None
++        for k,v in zip(FIXED,fixed[:len(FIXED)]):
++            if v is not None:setattr(data,k,v)
++        for k,v in zip(('use_dof','aperture_blades','aperture_rotation','aperture_ratio'),fixed[len(FIXED):]):setattr(data.dof,k,v)
++        ob=bpy.data.objects.new('Camera Transition',data);sc.collection.objects.link(ob);ob.rotation_mode='QUATERNION'
++        for frame,p,q,values in samples:
++            ob.location=p;ob.rotation_quaternion=q
++            ob.keyframe_insert('location',frame=frame);ob.keyframe_insert('rotation_quaternion',frame=frame)
++            for k,v in values.items():
++                if k.startswith('dof.'):
++                    setattr(data.dof,k[4:],v);data.keyframe_insert(k,frame=frame)
++                else:setattr(data,k,v);data.keyframe_insert(k,frame=frame)
++        for owner in (ob,data):
++            for fc in owner.animation_data.action.fcurves:
++                for point in fc.keyframe_points:point.interpolation='LINEAR'
++        routes=[('Transition start',start,ob),('Transition target',end+1,target)]
++        if preroll:routes.insert(0,('Before transition',start-1,preroll))
++        for name,frame,camera in routes:
++            m=sc.timeline_markers.new(name,frame=frame);created_markers.append(m);m.camera=camera;m['fork_shot']=True
++        ob['fork_transition_source']=source.name;ob['fork_transition_target']=target.name
++        sc.frame_set(old_frame,subframe=old_sub)
++        return ob
++    except Exception:
++        for m in created_markers:sc.timeline_markers.remove(m)
++        actions=[o.animation_data.action for o in (ob,data) if o and o.animation_data and o.animation_data.action]
++        if ob:bpy.data.objects.remove(ob,do_unlink=True)
++        if data:bpy.data.cameras.remove(data)
++        for act in actions:
++            if act.users==0:bpy.data.actions.remove(act)
++        sc.frame_set(old_frame,subframe=old_sub);sc.camera=old_camera
++        raise
++
++class FORK_OT_camera_transition(Operator):
++    bl_idname='fork.camera_transition';bl_label='Bake Spatial Camera Transition';bl_options={'REGISTER','UNDO'}
++    bl_description='Create a separate animated camera and start/target camera markers. Not an image dissolve'
++    source:StringProperty(name='From camera')
++    target:StringProperty(name='To camera')
++    start:IntProperty(name='First frame',default=1)
++    end:IntProperty(name='Last frame',default=25)
++    def invoke(self,context,event):
++        if not self.source:self.source=context.scene.camera.name if context.scene.camera else ''
++        self.start=context.scene.frame_current;self.end=self.start+24
++        return context.window_manager.invoke_props_dialog(self,width=450)
++    def draw(self,context):
++        for k in ('source','target'):self.layout.prop_search(self,k,bpy.data,'objects')
++        for k in ('start','end'):self.layout.prop(self,k)
++        self.layout.label(text='New camera with baked spatial blend, not a dissolve.')
++        self.layout.label(text='Matching projection/sensor. No camera markers in range.')
++        self.layout.label(text='Source cameras unchanged. Target cut at last + 1.')
++        self.layout.label(text='Pre-roll camera marker added only if none precedes it.')
++    def execute(self,context):
++        try:bake(context,context.scene.objects.get(self.source),context.scene.objects.get(self.target),self.start,self.end)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++class FORK_PT_camera_transition(Panel):
++    bl_space_type='SEQUENCE_EDITOR';bl_region_type='UI';bl_category='Shots';bl_label='Spatial Camera Transition'
++    def draw(self,context):
++        self.layout.operator('fork.camera_transition',icon='CAMERA_DATA')
++        self.layout.label(text='Baked movement between two cameras.')
++        self.layout.label(text='Original cameras/actions are not edited.')
++def register():
++    if getattr(bpy,'_fork_camera_transition_registered',False):return
++    for c in (FORK_OT_camera_transition,FORK_PT_camera_transition):bpy.utils.register_class(c)
++    bpy._fork_camera_transition_registered=True
++register()

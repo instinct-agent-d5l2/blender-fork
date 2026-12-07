@@ -1,0 +1,14 @@
+diff --git a/scripts/startup/fork_unified_hierarchy.py b/scripts/startup/fork_unified_hierarchy.py
+--- a/scripts/startup/fork_unified_hierarchy.py
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -202,8 +202,9 @@
+         layout.separator()
+         layout.label(text="Native Asset Browser placement", icon="ASSET_MANAGER")
+         layout.label(text="Drag assets onto the 3D Viewport.")
++        layout.label(text="The hierarchy list is not a custom drop target.")
+         if hasattr(bpy.ops.fork, "asset_browser"):
+-            layout.operator("fork.asset_browser", text="Open Asset Browser", icon="ASSET_MANAGER")
++            layout.operator("fork.asset_browser", text="Open Native Asset Browser", icon="ASSET_MANAGER")
+ 
+ classes = (FORK_OT_unified_object_select, FORK_OT_unified_visibility, FORK_OT_unified_sequence_select, FORK_PT_unified_hierarchy)
+ 

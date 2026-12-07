@@ -1,0 +1,42 @@
+--- a/scripts/startup/fork_features.py
++++ b/scripts/startup/fork_features.py
+@@ -131,7 +131,7 @@
+         raise ValueError('Select a foot bone or an object first')
+     if end < start or end - start > 10000:
+         raise ValueError('Choose an ordered range of at most 10001 frames')
+-    old_frame, old_camera = sc.frame_current, sc.camera
++    old_frame, old_subframe, old_camera = sc.frame_current, sc.frame_subframe, sc.camera
+     samples = []
+     try:
+         for frame in range(start, end + 1):
+@@ -143,7 +143,7 @@
+                 p = evaluated.matrix_world.translation
+             samples.append(p.copy())
+     finally:
+-        sc.frame_set(old_frame)
++        sc.frame_set(old_frame,subframe=old_subframe)
+         sc.camera = old_camera
+     label = ob.name + ('.' + bone.name if bone else '')
+     issues = []
+@@ -419,7 +419,7 @@
+             self.report({'ERROR'}, 'Assign a camera before capturing a thumbnail')
+             return {'CANCELLED'}
+         r = sc.render
+-        old = (sc.camera, sc.frame_current, r.resolution_x, r.resolution_y,
++        old = (sc.camera, sc.frame_current, sc.frame_subframe, r.resolution_x, r.resolution_y,
+                r.resolution_percentage, r.filepath, r.image_settings.file_format, r.use_sequencer)
+         try:
+             sc.frame_set(m.frame)
+@@ -439,9 +439,10 @@
+             self.report({'ERROR'}, 'Thumbnail failed: %s' % e)
+             return {'CANCELLED'}
+         finally:
+-            sc.camera, frame, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath, fmt, r.use_sequencer = old
++            camera, frame, subframe, r.resolution_x, r.resolution_y, r.resolution_percentage, r.filepath, fmt, r.use_sequencer = old
+             r.image_settings.file_format = fmt
+-            sc.frame_set(frame)
++            sc.frame_set(frame,subframe=subframe)
++            sc.camera=camera
+         return {'FINISHED'}
+ 
+ _thumbnail_pending = set()

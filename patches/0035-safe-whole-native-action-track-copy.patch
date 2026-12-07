@@ -1,0 +1,68 @@
+diff --git a/scripts/startup/fork_track_copy.py b/scripts/startup/fork_track_copy.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_track_copy.py
+@@ -0,0 +1,63 @@
++"""Explicit local NLA track copies, with independent copied Actions.
++Not a system clipboard, rig retargeter or video/audio track copier.
++"""
++import bpy
++from bpy.types import Operator
++from bpy.props import StringProperty
++
++PROPS=('action_frame_start','action_frame_end','frame_start','frame_end','scale','repeat','blend_type','extrapolation','influence','blend_in','blend_out','use_auto_blend','use_reverse','use_sync_length','use_animated_influence','use_animated_time','strip_time','mute')
++
++def _copy(context,name,face=False):
++    ob=context.object
++    if not ob or ob.library or ob.override_library:raise ValueError('Select a local editable object')
++    if face and ob.data and ob.data.users>1:raise ValueError('Make the face mesh single-user before copying facial tracks')
++    owner=getattr(ob.data,'shape_keys',None) if face else ob
++    if owner is None or owner.library or owner.override_library:raise ValueError('No local editable animation owner')
++    anim=owner.animation_data
++    source=anim.nla_tracks.get(name) if anim else None
++    if source is None:raise ValueError('Native track not found')
++    if anim.use_tweak_mode:raise ValueError('Exit NLA tweak mode before copying a track')
++    if not source.strips:raise ValueError('Track has no strips')
++    if len(source.strips)>200:raise ValueError('Copy up to 200 strips at a time')
++    for s in source.strips:
++        if s.type!='CLIP' or not s.action:raise ValueError('Only Action clip strips are supported, not transitions/metastrips')
++        if s.modifiers or s.fcurves or s.use_animated_influence or s.use_animated_time:raise ValueError('Animated strip controls or modifiers require a dedicated remap')
++    track=None;actions=[]
++    try:
++        track=anim.nla_tracks.new(prev=source);track.name=source.name+' copy'
++        for s in source.strips:
++            action=s.action.copy();actions.append(action)
++            dst=track.strips.new(s.name+' copy',int(s.frame_start),action)
++            # Native action timing first, then visible strip range, then controls.
++            for prop in PROPS:
++                if prop in {'scale','repeat','frame_start','frame_end'}:continue
++                setattr(dst,prop,getattr(s,prop))
++            dst.scale=s.scale;dst.repeat=s.repeat;dst.frame_start=s.frame_start;dst.frame_end=s.frame_end
++        track.mute=True;track.lock=source.lock;track.is_solo=False
++        # Copies start muted to avoid doubling the user's evaluated animation.
++    except Exception:
++        if track:anim.nla_tracks.remove(track)
++        for action in actions:
++            if action.users==0:bpy.data.actions.remove(action)
++        raise
++    return track
++
++class FORK_OT_copy_native_track(Operator):
++    bl_idname='fork.copy_native_track';bl_label='Copy Native Action Track';bl_options={'REGISTER','UNDO'}
++    name:StringProperty()
++    owner_kind:StringProperty(default='OBJECT')
++    def invoke(self,context,event):return context.window_manager.invoke_confirm(self,event)
++    def draw(self,context):
++        self.layout.label(text='Copy '+self.name+' with independent Actions.')
++        self.layout.label(text='Copy starts muted; source remains unchanged.')
++    def execute(self,context):
++        if self.owner_kind not in {'OBJECT','FACE'}:self.report({'ERROR'},'Unknown animation owner');return {'CANCELLED'}
++        try:track=_copy(context,self.name,self.owner_kind=='FACE')
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},track.name+' created muted. Enable it when ready')
++        return {'FINISHED'}
++
++def register():
++    if getattr(bpy,'_fork_track_copy_registered',False):return
++    bpy.utils.register_class(FORK_OT_copy_native_track);bpy._fork_track_copy_registered=True
++register()

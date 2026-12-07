@@ -1,0 +1,264 @@
+diff --git a/source/blender/editors/include/UI_interface_c.hh b/source/blender/editors/include/UI_interface_c.hh
+index 8b230a6..f8047d6 100644
+--- a/source/blender/editors/include/UI_interface_c.hh
++++ b/source/blender/editors/include/UI_interface_c.hh
+@@ -264,6 +264,10 @@ enum {
+    * However, sometimes this behavior is not desired, so it can be disabled with this flag.
+    */
+   UI_BUT2_ACTIVATE_ON_INIT_NO_SELECT = 1 << 0,
++  /** FORK: draw this button with a green success tint (brief 3: saved state). */
++  UI_BUT2_GREENALERT = 1 << 1,
++  /** FORK: draw this button with an orange unsaved-changes tint (brief 3). */
++  UI_BUT2_ORANGEALERT = 1 << 2,
+ };
+ 
+ /** #uiBut.dragflag */
+@@ -2241,6 +2245,8 @@ void uiLayoutSetActiveDefault(uiLayout *layout, bool active_default);
+ void uiLayoutSetActivateInit(uiLayout *layout, bool activate_init);
+ void uiLayoutSetEnabled(uiLayout *layout, bool enabled);
+ void uiLayoutSetRedAlert(uiLayout *layout, bool redalert);
++void uiLayoutSetGreenAlert(uiLayout *layout, bool greenalert);
++void uiLayoutSetOrangeAlert(uiLayout *layout, bool orangealert);
+ void uiLayoutSetAlignment(uiLayout *layout, char alignment);
+ void uiLayoutSetFixedSize(uiLayout *layout, bool fixed_size);
+ void uiLayoutSetKeepAspect(uiLayout *layout, bool keepaspect);
+@@ -2260,6 +2266,8 @@ bool uiLayoutGetActiveDefault(uiLayout *layout);
+ bool uiLayoutGetActivateInit(uiLayout *layout);
+ bool uiLayoutGetEnabled(uiLayout *layout);
+ bool uiLayoutGetRedAlert(uiLayout *layout);
++bool uiLayoutGetGreenAlert(uiLayout *layout);
++bool uiLayoutGetOrangeAlert(uiLayout *layout);
+ int uiLayoutGetAlignment(uiLayout *layout);
+ bool uiLayoutGetFixedSize(uiLayout *layout);
+ bool uiLayoutGetKeepAspect(uiLayout *layout);
+diff --git a/source/blender/editors/interface/interface_layout.cc b/source/blender/editors/interface/interface_layout.cc
+index 947ce71..7432fbf 100644
+--- a/source/blender/editors/interface/interface_layout.cc
++++ b/source/blender/editors/interface/interface_layout.cc
+@@ -161,6 +161,8 @@ struct uiLayout {
+   bool activate_init;
+   bool enabled;
+   bool redalert;
++  bool greenalert;
++  bool orangealert;
+   bool keepaspect;
+   /** For layouts inside grid-flow, they and their items shall never have a fixed maximal size. */
+   bool variable_size;
+@@ -1285,6 +1287,12 @@ static uiBut *uiItemFullO_ptr_ex(uiLayout *layout,
+   if (layout->redalert) {
+     UI_but_flag_enable(but, UI_BUT_REDALERT);
+   }
++  if (layout->greenalert) {
++    UI_but_flag2_enable(but, UI_BUT2_GREENALERT);
++  }
++  if (layout->orangealert) {
++    UI_but_flag2_enable(but, UI_BUT2_ORANGEALERT);
++  }
+ 
+   if (layout->active_default) {
+     UI_but_flag_enable(but, UI_BUT_ACTIVE_DEFAULT);
+@@ -2418,6 +2426,12 @@ void uiItemFullR(uiLayout *layout,
+     if (layout->redalert) {
+       UI_but_flag_enable(but, UI_BUT_REDALERT);
+     }
++    if (layout->greenalert) {
++      UI_but_flag2_enable(but, UI_BUT2_GREENALERT);
++    }
++    if (layout->orangealert) {
++      UI_but_flag2_enable(but, UI_BUT2_ORANGEALERT);
++    }
+ 
+     if (layout->activate_init) {
+       UI_but_flag_enable(but, UI_BUT_ACTIVATE_ON_INIT);
+@@ -2455,6 +2469,12 @@ void uiItemFullR(uiLayout *layout,
+     if (layout->redalert) {
+       UI_but_flag_enable(but, UI_BUT_REDALERT);
+     }
++    if (layout->greenalert) {
++      UI_but_flag2_enable(but, UI_BUT2_GREENALERT);
++    }
++    if (layout->orangealert) {
++      UI_but_flag2_enable(but, UI_BUT2_ORANGEALERT);
++    }
+ 
+     if (layout->activate_init) {
+       UI_but_flag_enable(but, UI_BUT_ACTIVATE_ON_INIT);
+@@ -3296,6 +3316,12 @@ static uiBut *uiItemL_(uiLayout *layout, const char *name, int icon)
+   if (layout->redalert) {
+     UI_but_flag_enable(but, UI_BUT_REDALERT);
+   }
++  if (layout->greenalert) {
++    UI_but_flag2_enable(but, UI_BUT2_GREENALERT);
++  }
++  if (layout->orangealert) {
++    UI_but_flag2_enable(but, UI_BUT2_ORANGEALERT);
++  }
+ 
+   return but;
+ }
+@@ -4881,6 +4907,8 @@ static void ui_litem_init_from_parent(uiLayout *litem, uiLayout *layout, int ali
+   litem->enabled = true;
+   litem->context = layout->context;
+   litem->redalert = layout->redalert;
++  litem->greenalert = layout->greenalert;
++  litem->orangealert = layout->orangealert;
+   litem->w = layout->w;
+   litem->emboss = layout->emboss;
+   litem->item.flag = (layout->item.flag &
+@@ -5225,6 +5253,16 @@ void uiLayoutSetRedAlert(uiLayout *layout, bool redalert)
+   layout->redalert = redalert;
+ }
+ 
++void uiLayoutSetGreenAlert(uiLayout *layout, bool greenalert)
++{
++  layout->greenalert = greenalert;
++}
++
++void uiLayoutSetOrangeAlert(uiLayout *layout, bool orangealert)
++{
++  layout->orangealert = orangealert;
++}
++
+ void uiLayoutSetKeepAspect(uiLayout *layout, bool keepaspect)
+ {
+   layout->keepaspect = keepaspect;
+@@ -5320,6 +5358,16 @@ bool uiLayoutGetRedAlert(uiLayout *layout)
+   return layout->redalert;
+ }
+ 
++bool uiLayoutGetGreenAlert(uiLayout *layout)
++{
++  return layout->greenalert;
++}
++
++bool uiLayoutGetOrangeAlert(uiLayout *layout)
++{
++  return layout->orangealert;
++}
++
+ bool uiLayoutGetKeepAspect(uiLayout *layout)
+ {
+   return layout->keepaspect;
+diff --git a/source/blender/editors/interface/interface_widgets.cc b/source/blender/editors/interface/interface_widgets.cc
+index 414b4fb..70ac48a 100644
+--- a/source/blender/editors/interface/interface_widgets.cc
++++ b/source/blender/editors/interface/interface_widgets.cc
+@@ -115,6 +115,8 @@ enum uiWidgetTypeEnum {
+ struct uiWidgetStateInfo {
+   /** Copy of #uiBut.flag (possibly with overrides for drawing). */
+   int but_flag;
++  /** Copy of #uiBut.flag2 (possibly with overrides for drawing). */
++  int but_flag2;
+   /** Copy of #uiBut.drawflag (possibly with overrides for drawing). */
+   int but_drawflag;
+ 
+@@ -1315,6 +1317,7 @@ static void widget_draw_icon(
+   else if (ELEM(but->type, UI_BTYPE_BUT, UI_BTYPE_DECORATOR)) {
+     uiWidgetStateInfo state = {0};
+     state.but_flag = but->flag;
++    state.but_flag2 = but->flag2;
+     state.but_drawflag = but->drawflag;
+     alpha *= widget_alpha_factor(&state);
+   }
+@@ -2530,6 +2533,26 @@ static void widget_state(uiWidgetType *wt, const uiWidgetStateInfo *state, eUIEm
+     }
+   }
+ 
++  /* FORK: save-status tints (brief 3). */
++  if (state->but_flag2 & UI_BUT2_GREENALERT) {
++    const uchar green[4] = {40, 200, 70};
++    if (wt->draw && emboss != UI_EMBOSS_NONE) {
++      color_blend_v3_v3(wt->wcol.inner, green, 0.55f);
++    }
++    else {
++      color_blend_v3_v3(wt->wcol.text, green, 0.55f);
++    }
++  }
++  if (state->but_flag2 & UI_BUT2_ORANGEALERT) {
++    const uchar orange[4] = {255, 150, 30};
++    if (wt->draw && emboss != UI_EMBOSS_NONE) {
++      color_blend_v3_v3(wt->wcol.inner, orange, 0.55f);
++    }
++    else {
++      color_blend_v3_v3(wt->wcol.text, orange, 0.55f);
++    }
++  }
++
+   if (state->but_flag & UI_BUT_DRAG_MULTI) {
+     /* the button isn't SELECT but we're editing this so draw with sel color */
+     copy_v4_v4_uchar(wt->wcol.inner, wt->wcol.inner_sel);
+@@ -4339,6 +4362,16 @@ static void widget_state_label(uiWidgetType *wt,
+     const uchar red[4] = {255, 0, 0};
+     color_blend_v3_v3(wt->wcol.text, red, 0.4f);
+   }
++
++  /* FORK: save-status tints (brief 3). */
++  if (state->but_flag2 & UI_BUT2_GREENALERT) {
++    const uchar green[4] = {40, 200, 70};
++    color_blend_v3_v3(wt->wcol.text, green, 0.55f);
++  }
++  if (state->but_flag2 & UI_BUT2_ORANGEALERT) {
++    const uchar orange[4] = {255, 150, 30};
++    color_blend_v3_v3(wt->wcol.text, orange, 0.55f);
++  }
+ }
+ 
+ static void widget_radiobut(uiWidgetColors *wcol,
+@@ -5090,6 +5123,7 @@ void ui_draw_but(const bContext *C, ARegion *region, uiStyle *style, uiBut *but,
+ 
+   uiWidgetStateInfo state = {0};
+   state.but_flag = but->flag;
++  state.but_flag2 = but->flag2;
+   state.but_drawflag = but->drawflag;
+ 
+   /* Override selected flag for drawing. */
+diff --git a/source/blender/makesrna/intern/rna_ui.cc b/source/blender/makesrna/intern/rna_ui.cc
+index ae852e2..9294173 100644
+--- a/source/blender/makesrna/intern/rna_ui.cc
++++ b/source/blender/makesrna/intern/rna_ui.cc
+@@ -1389,6 +1389,26 @@ static void rna_UILayout_alert_set(PointerRNA *ptr, bool value)
+   uiLayoutSetRedAlert(static_cast<uiLayout *>(ptr->data), value);
+ }
+ 
++static bool rna_UILayout_alert_green_get(PointerRNA *ptr)
++{
++  return uiLayoutGetGreenAlert(static_cast<uiLayout *>(ptr->data));
++}
++
++static void rna_UILayout_alert_green_set(PointerRNA *ptr, bool value)
++{
++  uiLayoutSetGreenAlert(static_cast<uiLayout *>(ptr->data), value);
++}
++
++static bool rna_UILayout_alert_orange_get(PointerRNA *ptr)
++{
++  return uiLayoutGetOrangeAlert(static_cast<uiLayout *>(ptr->data));
++}
++
++static void rna_UILayout_alert_orange_set(PointerRNA *ptr, bool value)
++{
++  uiLayoutSetOrangeAlert(static_cast<uiLayout *>(ptr->data), value);
++}
++
+ static void rna_UILayout_op_context_set(PointerRNA *ptr, int value)
+ {
+   uiLayoutSetOperatorContext(static_cast<uiLayout *>(ptr->data), wmOperatorCallContext(value));
+@@ -1707,6 +1727,18 @@ static void rna_def_ui_layout(BlenderRNA *brna)
+   prop = RNA_def_property(srna, "alert", PROP_BOOLEAN, PROP_NONE);
+   RNA_def_property_boolean_funcs(prop, "rna_UILayout_alert_get", "rna_UILayout_alert_set");
+ 
++  prop = RNA_def_property(srna, "alert_green", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_funcs(
++      prop, "rna_UILayout_alert_green_get", "rna_UILayout_alert_green_set");
++  RNA_def_property_ui_text(
++      prop, "Green Alert", "When true, buttons in this (sub)layout are drawn with a green success tint");
++
++  prop = RNA_def_property(srna, "alert_orange", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_funcs(
++      prop, "rna_UILayout_alert_orange_get", "rna_UILayout_alert_orange_set");
++  RNA_def_property_ui_text(
++      prop, "Orange Alert", "When true, buttons in this (sub)layout are drawn with an orange unsaved-changes tint");
++
+   prop = RNA_def_property(srna, "alignment", PROP_ENUM, PROP_NONE);
+   RNA_def_property_enum_items(prop, alignment_items);
+   RNA_def_property_enum_funcs(

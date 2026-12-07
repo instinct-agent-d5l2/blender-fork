@@ -1,0 +1,99 @@
+diff --git a/scripts/startup/fork_face_poses.py b/scripts/startup/fork_face_poses.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_face_poses.py
+@@ -0,0 +1,94 @@
++"""Named project facial poses: explicit shape-key values, no inferred phonemes."""
++import bpy
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,BoolProperty
++
++def _keys(context):
++    ob=context.object
++    if not ob or ob.type!='MESH' or not ob.data.shape_keys:raise ValueError('Select a mesh with shape keys')
++    return ob.data.shape_keys
++
++def _save(context,name,replace=False):
++    name=name.strip()
++    if not name:raise ValueError('Enter a facial pose name')
++    keys=_keys(context)
++    if not keys.use_relative:raise ValueError('Absolute shape-key timing is not a value-based facial pose')
++    if context.scene.library:raise ValueError('Linked scene is read-only')
++    values={k.name:float(k.value) for k in keys.key_blocks if k!=keys.reference_key}
++    if not values:raise ValueError('No expression shape keys on selected mesh')
++    bank=dict(context.scene.get('fork_face_pose_bank',{}))
++    if name in bank and not replace:raise ValueError('Pose exists. Enable Replace to overwrite it')
++    bank[name]=values;context.scene['fork_face_pose_bank']=bank
++    return values
++
++def _prepare(context,name):
++    keys=_keys(context)
++    if keys.library or keys.override_library:raise ValueError('Linked/override shape keys are not changed')
++    values=context.scene.get('fork_face_pose_bank',{}).get(name)
++    if values is None:raise ValueError('Facial pose not found')
++    if not keys.use_relative:raise ValueError('Absolute shape-key timing is not a value-based facial pose')
++    missing=[n for n in values if n not in keys.key_blocks]
++    if missing:raise ValueError('Missing shape keys: '+', '.join(missing[:8]))
++    if any(keys.key_blocks[n]==keys.reference_key for n in values):raise ValueError('Pose names a basis key')
++    for n,v in values.items():
++        key=keys.key_blocks[n]
++        if not key.slider_min<=v<=key.slider_max:raise ValueError('Value outside target slider range: '+n)
++        if key.mute:raise ValueError('Expression key is muted: '+n)
++    driven={d.data_path for d in keys.animation_data.drivers} if keys.animation_data else set()
++    if any(keys.key_blocks[n].path_from_id('value') in driven for n in values):raise ValueError('Pose contains driven keys; adjust the rig controls instead')
++    return keys,values
++
++def _apply(context,name):
++    keys,values=_prepare(context,name)
++    for n,v in values.items():keys.key_blocks[n].value=v
++    context.view_layer.update()
++    return len(values)
++
++class FORK_OT_face_pose_save(Operator):
++    bl_idname='fork.face_pose_save';bl_label='Save Facial Pose';bl_options={'REGISTER','UNDO'}
++    name:StringProperty(name='Pose name')
++    replace:BoolProperty(name='Replace existing pose',default=False)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=400)
++    def draw(self,context):
++        self.layout.prop(self,'name');self.layout.prop(self,'replace')
++        self.layout.label(text='Current expression shape-key values.')
++    def execute(self,context):
++        try:_save(context,self.name,self.replace)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_face_pose_apply(Operator):
++    bl_idname='fork.face_pose_apply';bl_label='Apply Facial Pose';bl_options={'REGISTER','UNDO'}
++    name:StringProperty()
++    def invoke(self,context,event):return context.window_manager.invoke_confirm(self,event)
++    def draw(self,context):
++        self.layout.label(text='Apply '+self.name)
++        self.layout.label(text='Shared meshes share shape-key values.')
++    def execute(self,context):
++        try:n=_apply(context,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},str(n)+' shape values applied. No automatic keys or lip sync')
++        return {'FINISHED'}
++
++class FORK_PT_face_poses(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Project Facial Poses'
++    @classmethod
++    def poll(cls,context):return context.object and context.object.type=='MESH' and context.object.data.shape_keys
++    def draw(self,context):
++        layout=self.layout;layout.prop(context.scene,'fork_face_pose_search',text='',icon='VIEWZOOM')
++        layout.operator('fork.face_pose_save',icon='ADD')
++        query=context.scene.fork_face_pose_search.casefold()
++        names=sorted(n for n in context.scene.get('fork_face_pose_bank',{}) if query in n.casefold())
++        for name in names[:30]:
++            op=layout.operator('fork.face_pose_apply',text=name);op.name=name
++        if len(names)>30:layout.label(text='First 30. Narrow the search.')
++        if not names:layout.label(text='No matching facial poses')
++        layout.label(text='Matching shape-key names only.')
++        layout.label(text='Project-local, no automatic lip sync.')
++
++def register():
++    if getattr(bpy,'_fork_face_poses_registered',False):return
++    bpy.types.Scene.fork_face_pose_search=StringProperty(name='Facial pose search',options={'TEXTEDIT_UPDATE'})
++    for c in (FORK_OT_face_pose_save,FORK_OT_face_pose_apply,FORK_PT_face_poses):bpy.utils.register_class(c)
++    bpy._fork_face_poses_registered=True
++register()

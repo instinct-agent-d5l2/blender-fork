@@ -1,0 +1,63 @@
+diff --git a/scripts/startup/fork_unified_hierarchy.py b/scripts/startup/fork_unified_hierarchy.py
+--- a/scripts/startup/fork_unified_hierarchy.py
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -117,6 +117,20 @@
+             context.view_layer.objects.active = next(iter(context.selected_objects), None)
+         return {"FINISHED"}
+ 
++class FORK_OT_unified_visibility(Operator):
++    bl_idname = "fork.unified_visibility"
++    bl_label = "Toggle Viewport Visibility"
++    bl_options = {"INTERNAL", "UNDO"}
++    name: StringProperty()
++    hidden: BoolProperty(default=False)
++    def execute(self, context):
++        ob = context.scene.objects.get(self.name)
++        if ob is None or ob.name not in context.view_layer.objects:
++            self.report({"ERROR"}, "Object is no longer in this view layer")
++            return {"CANCELLED"}
++        ob.hide_set(self.hidden)
++        return {"FINISHED"}
++
+ class FORK_OT_unified_sequence_select(Operator):
+     bl_idname = "fork.unified_sequence_select"
+     bl_label = "Select Timeline Element"
+@@ -166,16 +180,12 @@
+         layout.prop(sc, "fork_unified_role", text="Role")
+         layout.operator("fork.scene_role", text="Group Selected by Role", icon="OUTLINER_COLLECTION")
+         box = layout.box()
+-        box.label(text="Objects", icon="OBJECT_DATA")
++        box.label(text="Native Collection Hierarchy", icon="OUTLINER_COLLECTION")
+         objects = _scene_objects(context)
+-        for ob in objects[:100]:
+-            row = box.row(align=True)
+-            op = row.operator("fork.unified_object_select", text="", icon="CHECKBOX_HLT" if ob.select_get() else "CHECKBOX_DEHLT")
+-            op.name = ob.name
+-            op.extend = True
+-            row.label(text=ob.name, icon="OUTLINER_OB_MESH" if ob.type == "MESH" else "OBJECT_DATA")
++        seen = set()
++        _draw_collection_tree(box, context, sc.collection, seen)
+         if len(objects) > 100:
+-            box.label(text="First 100; narrow search")
++            box.label(text="First 100 objects; narrow search")
+         if not objects:
+             box.label(text="No matching objects")
+         seq = layout.box()
+@@ -187,7 +197,7 @@
+             op.kind = kind
+             op.name = name
+             op.extend = True
+-            icon = "CAMERA_DATA" if kind == "SHOT" else ("SOUND" if getattr(item, "type", "") == "SOUND" else "SEQ_STRIP")
++            icon = "CAMERA_DATA" if kind == "SHOT" else ("SOUND" if getattr(item, "type", "") == "SOUND" else "TIME")
+             row.label(text=f"{frame}: {name}", icon=icon)
+         layout.separator()
+         layout.label(text="Native Asset Browser placement", icon="ASSET_MANAGER")
+@@ -195,7 +205,7 @@
+         if hasattr(bpy.ops.fork, "asset_browser"):
+             layout.operator("fork.asset_browser", text="Open Asset Browser", icon="ASSET_MANAGER")
+ 
+-classes = (FORK_OT_unified_object_select, FORK_OT_unified_sequence_select, FORK_PT_unified_hierarchy)
++classes = (FORK_OT_unified_object_select, FORK_OT_unified_visibility, FORK_OT_unified_sequence_select, FORK_PT_unified_hierarchy)
+ 
+ def register():
+     if getattr(bpy, "_fork_unified_hierarchy_registered", False):

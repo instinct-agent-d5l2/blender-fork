@@ -1,0 +1,22 @@
+diff --git a/scripts/startup/fork_unified_hierarchy.py b/scripts/startup/fork_unified_hierarchy.py
+--- a/scripts/startup/fork_unified_hierarchy.py
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -8,7 +8,7 @@
+ from bpy.types import Operator, Panel
+ from bpy.props import StringProperty, BoolProperty, EnumProperty
+ 
+-MODULE_VERSION = 2
++MODULE_VERSION = 3
+ 
+ def _in_scope(context):
+     return bool(context.workspace and context.workspace.name.startswith(("Animation", "Cinematics")))
+@@ -176,7 +176,8 @@
+ 
+ class FORK_PT_unified_hierarchy(Panel):
+     bl_space_type = "VIEW_3D"
+-    bl_region_type = "TOOLS"
++    # Sidebar panels with a category must use the VIEW_3D UI region.
++    bl_region_type = "UI"
+     bl_category = "Hierarchy"
+     bl_label = "Scene + Sequence"
+     bl_order = -1000

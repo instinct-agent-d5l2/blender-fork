@@ -1,0 +1,54 @@
+name: Smaller single Windows download
+'on':
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Successful build-fork run ID for the exact current commit
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require a successful full build for this exact commit
+        uses: actions/github-script@v7
+        env:
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+        with:
+          script: |
+            const id = Number(process.env.ARTIFACT_RUN_ID || '');
+            if (!Number.isSafeInteger(id) || id <= 0) throw new Error('artifact_run_id must be a positive run ID');
+            const r = await github.rest.actions.getWorkflowRun({owner: context.repo.owner, repo: context.repo.repo, run_id: id});
+            if (!r.data.path.includes('build-fork.yml') || r.data.conclusion !== 'success' || r.data.head_sha !== context.sha) throw new Error('A successful full build for this exact commit is required');
+      - uses: actions/download-artifact@v4
+        with:
+          name: blender-fork-windows-portable
+          path: downloaded-runtime
+          run-id: ${{ inputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+      - name: Extract full already-patched runtime
+        shell: pwsh
+        run: |
+          Expand-Archive -Path downloaded-runtime/blender-fork-windows-portable.zip -DestinationPath install -Force
+          if (!(Test-Path install/blender.exe)) { throw 'Full build artifact is missing blender.exe' }
+          if (!(Test-Path install/4.2/scripts/startup/fork_unified_hierarchy.py)) { throw 'Full build artifact is missing the unified hierarchy module' }
+      - name: Compress and independently test both candidates
+        shell: pwsh
+        run: ./tools/package-smaller.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-fork-smaller-candidates
+          path: deliver/*
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compact-package-test-evidence
+          path: evidence/
+          retention-days: 7

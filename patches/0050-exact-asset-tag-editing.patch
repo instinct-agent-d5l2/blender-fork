@@ -1,0 +1,70 @@
+--- a/scripts/startup/fork_assets.py
++++ b/scripts/startup/fork_assets.py
+@@ -13,9 +13,10 @@
+ 
+ def _find(kind,name):
+     if kind not in KINDS:raise ValueError('Unsupported native asset kind')
+-    item=getattr(bpy.data,KINDS[kind]).get(name)
+-    if item is None:raise ValueError('Asset data not found')
+-    return item
++    items=[item for item in getattr(bpy.data,KINDS[kind]) if item.name==name]
++    if not items:raise ValueError('Asset data not found')
++    if len(items)>1:raise ValueError('Ambiguous local/linked asset name. Use a unique local asset name first')
++    return items[0]
+ 
+ def _current(context,kind):
+     ob=context.object
+@@ -71,6 +72,36 @@
+             tag=item.asset_data.tags.get('favourite')
+             if tag:item.asset_data.tags.remove(tag)
+             else:item.asset_data.tags.new('favourite')
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++def _edit_tag(kind,name,tag,remove=False):
++    item=_find(kind,name)
++    if item.library or item.override_library:raise ValueError('Use local editable assets')
++    if not item.asset_data:raise ValueError('Data is not marked as an asset')
++    tag=tag.strip()
++    if not tag:raise ValueError('Enter one exact tag name')
++    if tag=='favourite' or tag.startswith('category:'):raise ValueError('Use category and favourite controls for reserved tags')
++    existing=item.asset_data.tags.get(tag)
++    if remove:
++        if not existing:raise ValueError('Exact tag not found')
++        item.asset_data.tags.remove(existing)
++    elif not existing:item.asset_data.tags.new(tag,skip_if_exists=True)
++    return item
++
++class FORK_OT_asset_tag(Operator):
++    bl_idname='fork.asset_tag';bl_label='Edit Asset Tags';bl_options={'REGISTER','UNDO'}
++    kind:StringProperty();name:StringProperty()
++    tag:StringProperty(name='Exact tag')
++    operation:EnumProperty(name='Change',items=[('ADD','Add','Add one native tag'),('REMOVE','Remove','Remove the exact native tag')])
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=440)
++    def draw(self,context):
++        self.layout.label(text=self.name)
++        self.layout.prop(self,'operation');self.layout.prop(self,'tag')
++        self.layout.label(text='One exact tag. Commas stay part of its name.')
++        self.layout.label(text='Category and favourite tags use their own controls.')
++    def execute(self,context):
++        try:_edit_tag(self.kind,self.name,self.tag,self.operation=='REMOVE')
+         except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
+         return {'FINISHED'}
+ 
+@@ -170,6 +201,7 @@
+             else:row.label(text=item.name)
+             op=row.operator('fork.asset_favourite',text='',icon='SOLO_ON' if item.asset_data.tags.get('favourite') else 'SOLO_OFF');op.kind=kind;op.name=item.name
+             box.label(text=kind.title())
++            op=box.operator('fork.asset_tag',text='Edit Tags',icon='GREASEPENCIL');op.kind=kind;op.name=item.name
+             if kind in {'OBJECT','MATERIAL','WORLD','COLLECTION'} and hasattr(bpy.types,'FORK_OT_replace_native_asset'):
+                 op=box.operator('fork.replace_native_asset',text='Replace Selected Data',icon='FILE_REFRESH');op.kind=kind;op.name=item.name
+             op=box.operator('fork.asset_preview',text='Generate Preview',icon='IMAGE_DATA');op.kind=kind;op.name=item.name
+@@ -182,7 +214,7 @@
+         col.label(text='Previews in Asset Browser.')
+         col.label(text='No rig remapping.')
+ 
+-classes=(FORK_OT_asset_mark,FORK_OT_asset_favourite,FORK_OT_asset_select,FORK_OT_asset_export,FORK_OT_asset_preview,FORK_OT_asset_browser,FORK_OT_asset_browser_return,FORK_PT_assets)
++classes=(FORK_OT_asset_tag,FORK_OT_asset_mark,FORK_OT_asset_favourite,FORK_OT_asset_select,FORK_OT_asset_export,FORK_OT_asset_preview,FORK_OT_asset_browser,FORK_OT_asset_browser_return,FORK_PT_assets)
+ def register():
+     if getattr(bpy,'_fork_assets_registered',False):return
+     bpy.types.Scene.fork_asset_search=StringProperty(name='Search assets',options={'TEXTEDIT_UPDATE'})

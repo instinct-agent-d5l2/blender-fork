@@ -1,0 +1,525 @@
+name: Build Blender Fork
+on:
+  workflow_dispatch:
+    inputs:
+      run_linux:
+        description: Run Linux lite smoke (disable to avoid a duplicate Linux charge)
+        required: true
+        type: boolean
+        default: true
+      run_windows:
+        description: Run the full Windows build and acceptance (manual dispatch only)
+        required: true
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths-ignore:
+      - "tools/**"
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/brief-workflows.yml"
+      - "patches/001[89]*"
+      - "patches/00[2-5][0-9]*"
+
+# Full Linux source compilation. Python-only refinements use the Windows workflow probes.
+# Repository is private; do not assume runner minutes are free. Manual rebuild is retained.
+
+jobs:
+  linux-smoke:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_linux)
+    # 'make lite' build: verifies fork patches compile + link within runner limits.
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+          df -h /
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y git-lfs ninja-build ccache libx11-dev libxxf86vm-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev libegl-dev libwayland-dev wayland-protocols libxkbcommon-dev libdbus-1-dev linux-libc-dev xvfb xauth imagemagick && git lfs install
+      - name: Fetch Blender source (v4.2.23 LTS)
+        run: git clone --depth 1 --branch v4.2.23 https://projects.blender.org/blender/blender.git $GITHUB_WORKSPACE/blender
+      - name: Fetch precompiled libraries (Git LFS, v4.2 branch)
+        # 4.2 requires libs as an in-tree submodule: blender/lib/linux_x64 WITH its .git
+        run: |
+          git clone --depth 1 --branch blender-v4.2-release https://projects.blender.org/blender/lib-linux_x64.git $GITHUB_WORKSPACE/blender/lib/linux_x64
+          df -h /
+      - name: Apply fork patches
+        run: |
+          cd $GITHUB_WORKSPACE/blender
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            [ -f "$p" ] || continue
+            git apply "$p" || { echo "PATCH FAILED: $p"; exit 1; }
+          done
+          for asset in \
+            "$GITHUB_WORKSPACE/fork-assets/startup.blend" \
+            "$GITHUB_WORKSPACE/fork-assets/layout-templates/fork-workspaces.blend" \
+            "$GITHUB_WORKSPACE/fork-assets/layout-templates/stock-workspaces.blend"; do
+            test -s "$asset" || { echo "REQUIRED BINARY ASSET MISSING: $asset"; exit 1; }
+          done
+          mkdir -p release/datafiles scripts/startup/fork_layout_templates
+          cp "$GITHUB_WORKSPACE/fork-assets/startup.blend" release/datafiles/
+          cp "$GITHUB_WORKSPACE"/fork-assets/layout-templates/*.blend scripts/startup/fork_layout_templates/
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-lite-${{ github.sha }}
+          restore-keys: ccache-lite-
+      - name: Configure (lite)
+        # lite config omits the explicit OpenEXR/Imath/TBB/boost link targets, but
+        # libOpenImageIO.so drags them in transitively - rpath-link resolves at link time.
+        run: |
+          cd $GITHUB_WORKSPACE/blender
+          L=$GITHUB_WORKSPACE/blender/lib/linux_x64
+          cmake -B ../build -G Ninja -C build_files/cmake/config/blender_lite.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DWITH_LIBS_PRECOMPILED=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath-link,$L/openexr/lib -Wl,-rpath-link,$L/imath/lib -Wl,-rpath-link,$L/tbb/lib -Wl,-rpath-link,$L/boost/lib" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build
+        run: cmake --build $GITHUB_WORKSPACE/build --parallel 4
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build $GITHUB_WORKSPACE/build --target install
+          L=$GITHUB_WORKSPACE/blender/lib/linux_x64
+          export LD_LIBRARY_PATH=$L/openexr/lib:$L/imath/lib:$L/tbb/lib:$L/boost/lib:$L/openimageio/lib
+          $GITHUB_WORKSPACE/build/bin/blender --version
+          $GITHUB_WORKSPACE/build/bin/blender -b --python-exit-code 1 --python-expr "import bpy; print('WS:', [w.name for w in bpy.data.workspaces])"
+          mkdir -p "$GITHUB_WORKSPACE/linux-acceptance"
+          $GITHUB_WORKSPACE/build/bin/blender -b --factory-startup --python-exit-code 1 --python "$GITHUB_WORKSPACE/tools/verify_shots.py" 2>&1 | tee "$GITHUB_WORKSPACE/linux-acceptance/verify_shots.py.log"
+          echo "RESULT script=verify_shots.py passes=1 fails=0"
+          # verify_hierarchy.py creates a SOUND strip and requires Audaspace.
+          # The Linux lite preset is built without Audaspace; run that test only
+          # in the full Windows runtime job below.
+          for test in \
+            verify_assets.py \
+            verify_asset_tags.py \
+            verify_asset_replace.py \
+            verify_unified_hierarchy.py \
+            verify_sequence_hierarchy_shots.py \
+            verify_shot_manager_scope.py \
+            verify_shot_range_consistency.py \
+            verify_retarget.py; do
+            echo "=== LINUX LITE CORE ACCEPTANCE: $test ==="
+            $GITHUB_WORKSPACE/build/bin/blender -b --factory-startup --python-exit-code 1 --python "$GITHUB_WORKSPACE/tools/$test" 2>&1 | tee "$GITHUB_WORKSPACE/linux-acceptance/$test.log" || exit 1
+            echo "RESULT script=$test passes=1 fails=0"
+          done
+          # fork patch proof: SAVE-button patch marker must be present in bl_ui.space_topbar
+          $GITHUB_WORKSPACE/build/bin/blender -b --python-exit-code 1 --python-expr "import bl_ui.space_topbar as st; print('FORK_TOPBAR_SAVE:', getattr(st, 'FORK_TOPBAR_SAVE', False)); assert st.FORK_TOPBAR_SAVE is True"
+      - name: Linux UI lifecycle probes under Xvfb
+        shell: bash
+        run: |
+          set -o pipefail
+          L=$GITHUB_WORKSPACE/blender/lib/linux_x64
+          export LD_LIBRARY_PATH=$L/openexr/lib:$L/imath/lib:$L/tbb/lib:$L/boost/lib:$L/openimageio/lib
+          export FORK_SAVE_EVIDENCE=$GITHUB_WORKSPACE/save-ui-evidence
+          mkdir -p "$FORK_SAVE_EVIDENCE" "$GITHUB_WORKSPACE/linux-acceptance"
+          xvfb-run -a $GITHUB_WORKSPACE/build/bin/blender --factory-startup --python-exit-code 1 --python "$GITHUB_WORKSPACE/tools/verify_save_lifecycle_ui_linux.py" 2>&1 | tee "$GITHUB_WORKSPACE/linux-acceptance/verify_save_lifecycle_ui_linux.py.log"
+          echo "RESULT script=verify_save_lifecycle_ui_linux.py passes=1 fails=0"
+          xvfb-run -a $GITHUB_WORKSPACE/build/bin/blender --factory-startup --python-exit-code 1 --python "$GITHUB_WORKSPACE/tools/verify_save_ui_linux.py" 2>&1 | tee "$GITHUB_WORKSPACE/linux-acceptance/verify_save_ui_linux.py.log"
+          echo "RESULT script=verify_save_ui_linux.py passes=1 fails=0"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-fork-linux-acceptance-logs
+          path: |
+            linux-acceptance/
+            save-ui-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-fork-linux-lite
+          path: ${{ github.workspace }}/build/bin/blender
+          retention-days: 7
+      - name: Package runtime tarball (for external screenshot verification)
+        run: |
+          L=$GITHUB_WORKSPACE/blender/lib/linux_x64
+          cd $GITHUB_WORKSPACE
+          export LD_LIBRARY_PATH=$L/openexr/lib:$L/imath/lib:$L/tbb/lib:$L/boost/lib:$L/openimageio/lib
+          echo '=== ldd (linked libraries) ==='
+          ldd build/bin/blender || true
+          mkdir -p runtime/sys runtime/scripts runtime/datafiles
+          cp build/bin/blender runtime/
+          ldd build/bin/blender | grep -o '/[^ ]*' | grep "^$L" | sort -u > /tmp/needed.txt || true
+          while read -r f; do cp --parents "$f" runtime/sys 2>/dev/null || true; done < /tmp/needed.txt
+          cp -a blender/scripts/* runtime/scripts/
+          cp -a blender/release/datafiles/* runtime/datafiles/
+          cp -a $L/python runtime/python || true
+          tar czf runtime.tar.gz -C runtime .
+          du -h runtime.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-fork-runtime
+          path: ${{ github.workspace }}/runtime.tar.gz
+          retention-days: 3
+
+  windows-build:
+    # Full Windows build, preserving rendering, audio, IK, codecs and import/export. Manual dispatch only,
+    # so ordinary pushes do not burn a ~2h Windows runner. Build + test only:
+    # no release, no publishing (gated on the owner's typed yes).
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      SCCACHE_CACHE_SIZE: 5G
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      # Cache is deliberately keyed by the Blender/MSVC toolchain family, not commit.
+      # A unique run suffix allows the cache to be refreshed on a later run while
+      # restore-keys always falls back to the stable family prefix.
+      - name: Restore sccache directory
+        id: sccache_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\sccache-cache
+          key: windows-sccache-blender-4.2.23-msvc-vs2022-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            windows-sccache-blender-4.2.23-msvc-vs2022-v1-
+      - name: Install and verify sccache (optional)
+        id: sccache_setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $version = '0.20.1'
+            $archive = Join-Path $env:RUNNER_TEMP "sccache-$version-windows.zip"
+            $extract = Join-Path $env:RUNNER_TEMP "sccache-$version-windows"
+            $bin = Join-Path $extract 'bin'
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            $env:SCCACHE_DIR = Join-Path $env:RUNNER_TEMP 'sccache-cache'
+            New-Item -ItemType Directory -Force $env:SCCACHE_DIR | Out-Null
+            "SCCACHE_DIR=$env:SCCACHE_DIR" | Add-Content -Path $env:GITHUB_ENV
+            $url = "https://github.com/mozilla/sccache/releases/download/v$version/sccache-v$version-x86_64-pc-windows-msvc.zip"
+            Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+            $expectedSha256 = 'ca500a01139e9af8d5f5a5e69b6a0dd941ed79ed3399a91cc35bba484fe732fa'
+            $actualSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha256 -ne $expectedSha256) { throw "sccache archive SHA256 mismatch: $actualSha256" }
+            Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+            $exe = Get-ChildItem -LiteralPath $extract -Filter 'sccache.exe' -Recurse | Select-Object -First 1
+            if (!$exe) { throw 'The official sccache archive did not contain sccache.exe' }
+            Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $bin 'sccache.exe') -Force
+            $exePath = Join-Path $bin 'sccache.exe'
+            & $exePath --version
+            if ($LASTEXITCODE -ne 0) { throw 'sccache --version failed' }
+            Add-Content -Path $env:GITHUB_PATH -Value $bin
+            & $exePath --start-server
+            if ($LASTEXITCODE -ne 0) { throw 'sccache server did not start' }
+            "enabled=true" | Add-Content -Path $env:GITHUB_OUTPUT
+            Write-Host "sccache enabled; local cache cap is $env:SCCACHE_CACHE_SIZE"
+          }
+          catch {
+            Write-Warning "sccache setup failed; continuing with the original uncached MSVC build: $_"
+            "enabled=false" | Add-Content -Path $env:GITHUB_OUTPUT
+          }
+      - name: Record sccache stats before compile
+        if: steps.sccache_setup.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          try {
+            & sccache --show-stats 2>&1 | Tee-Object -FilePath "${{ github.workspace }}/sccache-before.txt"
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not read pre-build sccache stats' }
+          } catch { Write-Warning "Pre-build sccache stats unavailable: $_" }
+      - name: Fetch Blender source (v4.2.23 LTS)
+        timeout-minutes: 10
+        run: git clone -c core.autocrlf=false --depth 1 --branch v4.2.23 https://projects.blender.org/blender/blender.git $env:GITHUB_WORKSPACE\blender
+      - name: Fetch precompiled libraries (Git LFS, v4.2 branch)
+        timeout-minutes: 45
+        run: |
+          git lfs install
+          git clone -c core.autocrlf=false --depth 1 --branch blender-v4.2-release https://projects.blender.org/blender/lib-windows_x64.git $env:GITHUB_WORKSPACE\blender\lib\windows_x64
+      - name: Apply fork patches
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE/blender"
+          # Windows checkouts can hand us CRLF patch files; git apply then reports
+          # "patch does not apply". Strip CRs before applying (also see .gitattributes).
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            [ -f "$p" ] || continue
+            sed -i 's/\r$//' "$p"
+            git apply "$p" || { echo "PATCH FAILED: $p"; exit 1; }
+          done
+          for asset in \
+            "$GITHUB_WORKSPACE/fork-assets/startup.blend" \
+            "$GITHUB_WORKSPACE/fork-assets/layout-templates/fork-workspaces.blend" \
+            "$GITHUB_WORKSPACE/fork-assets/layout-templates/stock-workspaces.blend"; do
+            test -s "$asset" || { echo "REQUIRED BINARY ASSET MISSING: $asset"; exit 1; }
+          done
+          mkdir -p release/datafiles scripts/startup/fork_layout_templates
+          cp "$GITHUB_WORKSPACE/fork-assets/startup.blend" release/datafiles/
+          cp "$GITHUB_WORKSPACE"/fork-assets/layout-templates/*.blend scripts/startup/fork_layout_templates/
+      - name: Configure full Windows release
+        timeout-minutes: 20
+        # -S is required: the runner's CWD is the fork repo, not the Blender source.
+        # github.workspace is substituted by the runner before the shell runs;
+        # $env: expansion inside -D args proved unreliable (literal prefix bug).
+        # Blender 4.2.23's WITH_WINDOWS_SCCACHE selects /Z7 for both compile and
+        # release symbols; /Zi and /ZI are not cache-safe with MSVC sccache.
+        shell: pwsh
+        env:
+          SCCACHE_ENABLED: ${{ steps.sccache_setup.outputs.enabled }}
+        run: |
+          $cmakeArgs = @(
+            '-S', "${{ github.workspace }}/blender",
+            '-B', "${{ github.workspace }}/build",
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/install"
+          )
+          if ($env:SCCACHE_ENABLED -eq 'true') {
+            $cmakeArgs += @(
+              '-DWITH_WINDOWS_SCCACHE=ON',
+              '-DCMAKE_C_COMPILER_LAUNCHER=sccache',
+              '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache'
+            )
+            Write-Host 'Configuring Ninja + sccache + MSVC /Z7.'
+          } else {
+            Write-Host 'Configuring the original Ninja + MSVC build without sccache.'
+          }
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit $LASTEXITCODE" }
+      - name: Build and install
+        id: build_and_install
+        timeout-minutes: 285
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & cmake --build "${{ github.workspace }}/build" --config Release --target install
+          $exitCode = $LASTEXITCODE
+          $sw.Stop()
+          $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+          "COMPILE_SECONDS=$seconds" | Add-Content -Path $env:GITHUB_ENV
+          Write-Host "RESULT compile_seconds=$seconds exit=$exitCode"
+          if ($exitCode -ne 0) { throw "Build/install failed with exit $exitCode" }
+      - name: Record sccache stats after compile
+        if: always() && steps.sccache_setup.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          try {
+            & sccache --show-stats 2>&1 | Tee-Object -FilePath "${{ github.workspace }}/sccache-after.txt"
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not read post-build sccache stats' }
+            & sccache --stop-server 2>&1 | Out-Host
+          } catch { Write-Warning "Post-build sccache stats unavailable: $_" }
+      - name: Smoke test
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & "${{ github.workspace }}/install/blender.exe" --version
+          & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --python-expr "import bpy; print('WS:', [w.name for w in bpy.data.workspaces])"
+          & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --python-expr "import bl_ui.space_topbar as st; print('FORK_TOPBAR_SAVE:', getattr(st, 'FORK_TOPBAR_SAVE', False)); assert st.FORK_TOPBAR_SAVE is True"
+          $sw.Stop()
+          $prior = 0.0; if ($env:TEST_SECONDS) { $prior = [double]$env:TEST_SECONDS }
+          $total = [math]::Round($prior + $sw.Elapsed.TotalSeconds, 2)
+          "TEST_SECONDS=$total" | Add-Content -Path $env:GITHUB_ENV
+      - name: Runtime capability tests
+        timeout-minutes: 45
+        id: full_runtime
+        continue-on-error: true
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          New-Item -ItemType Directory -Force "${{ github.workspace }}/windows-core-logs" | Out-Null
+          & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_runtime.py" *> "${{ github.workspace }}/windows-core-logs/verify_runtime.py.log"
+          if ($LASTEXITCODE -ne 0) { throw "Runtime capability test failed" }
+          & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_shots.py" *> "${{ github.workspace }}/windows-core-logs/verify_shots.py.log"
+          if ($LASTEXITCODE -ne 0) { throw "Shot data test failed" }
+          & "${{ github.workspace }}/install/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_thumbnails.py" *> "${{ github.workspace }}/windows-core-logs/verify_thumbnails.py.log"
+          if ($LASTEXITCODE -ne 0) { throw "Thumbnail/dissolve test failed" }
+          $core = @(
+            'verify_hierarchy.py',
+            'verify_assets.py',
+            'verify_asset_tags.py',
+            'verify_asset_replace.py',
+            'verify_unified_hierarchy.py',
+            'verify_sequence_hierarchy_shots.py',
+            'verify_shot_manager_scope.py',
+            'verify_shot_range_consistency.py'
+          )
+          foreach ($script in $core) {
+            & "${{ github.workspace }}/install/blender.exe" -b --factory-startup --python-exit-code 1 --python "${{ github.workspace }}/tools/$script" *> "${{ github.workspace }}/windows-core-logs/$script.log"
+            if ($LASTEXITCODE -ne 0) { throw "Core acceptance failed: $script" }
+            Write-Host "RESULT script=$script passes=1 fails=0"
+          }
+          $sw.Stop()
+          $prior = 0.0; if ($env:TEST_SECONDS) { $prior = [double]$env:TEST_SECONDS }
+          $total = [math]::Round($prior + $sw.Elapsed.TotalSeconds, 2)
+          "TEST_SECONDS=$total" | Add-Content -Path $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-fork-windows-core-acceptance-logs
+          path: ${{ github.workspace }}/windows-core-logs/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Package portable zip
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          Compress-Archive -Path "${{ github.workspace }}/install/*" -DestinationPath "${{ github.workspace }}/blender-fork-windows-portable.zip"
+          Get-Item "${{ github.workspace }}/blender-fork-windows-portable.zip" | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,1)}}
+          $sw.Stop()
+          "PACKAGE_SECONDS=$([math]::Round($sw.Elapsed.TotalSeconds,2))" | Add-Content -Path $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blender-fork-windows-portable
+          path: ${{ github.workspace }}/blender-fork-windows-portable.zip
+          retention-days: 3
+      - name: Build Inno Setup installer
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $iscc = "C:/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+          }
+          New-Item -ItemType Directory -Force "${{ github.workspace }}/installer-output" | Out-Null
+          & $iscc "/DSourceRoot=${{ github.workspace }}/install" "/DOutputRoot=${{ github.workspace }}/installer-output" "${{ github.workspace }}/installer/blender-fork.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed" }
+          $sw.Stop()
+          $prior = 0.0; if ($env:PACKAGE_SECONDS) { $prior = [double]$env:PACKAGE_SECONDS }
+          "PACKAGE_SECONDS=$([math]::Round($prior + $sw.Elapsed.TotalSeconds,2))" | Add-Content -Path $env:GITHUB_ENV
+      - name: Fresh install, paths with spaces, save-reopen and uninstall test
+        timeout-minutes: 30
+        id: installer_test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $setup = Get-ChildItem "${{ github.workspace }}/installer-output/*.exe" | Select-Object -First 1
+          $dest = Join-Path $env:RUNNER_TEMP "Blender test path with spaces"
+          $p = Start-Process $setup.FullName -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$dest`"", "/LOG=`"${{ github.workspace }}/installer-output/install.log`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer exit $($p.ExitCode)" }
+          & "$dest/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_runtime.py"
+          $runtimeExit = $LASTEXITCODE
+          $size = (Get-ChildItem $dest -File -Recurse | Measure-Object Length -Sum).Sum
+          $report = @{installer_bytes=$setup.Length; installed_bytes=$size; source_commit='${{ github.sha }}'; hardware='GitHub Windows runner, not physical Win10'; runtime_exit=$runtimeExit}
+          $p = Start-Process "$dest/unins000.exe" -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Uninstaller exit $($p.ExitCode)" }
+          if (Test-Path "$dest/blender.exe") { throw "blender.exe remains after uninstall" }
+          $report | ConvertTo-Json | Set-Content "${{ github.workspace }}/installer-output/size-and-test-report.json"
+          if ($runtimeExit -ne 0) { throw "Installed render/runtime test failed; install and uninstall result retained" }
+          $sw.Stop()
+          $prior = 0.0; if ($env:TEST_SECONDS) { $prior = [double]$env:TEST_SECONDS }
+          "TEST_SECONDS=$([math]::Round($prior + $sw.Elapsed.TotalSeconds,2))" | Add-Content -Path $env:GITHUB_ENV
+      - name: NSIS size and install/uninstall comparison
+        timeout-minutes: 35
+        id: nsis_test
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "NSIS install failed" }
+          $compiler = "C:/Program Files (x86)/NSIS/makensis.exe"
+          python "${{ github.workspace }}/tools/nsis_manifest.py" --source-root "${{ github.workspace }}/install" --output "${{ github.workspace }}/installer-output/nsis-uninstall.nsh"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS manifest failed" }
+          $sourceRoot = (Resolve-Path "${{ github.workspace }}/install").Path
+          $outputRoot = (Resolve-Path "${{ github.workspace }}/installer-output").Path
+          $manifestPath = (Resolve-Path "${{ github.workspace }}/installer-output/nsis-uninstall.nsh").Path
+          & $compiler "/DSourceRoot=$sourceRoot" "/DOutputRoot=$outputRoot" "/DManifestPath=$manifestPath" "${{ github.workspace }}/installer/blender-fork.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "NSIS compilation failed" }
+          $setup = Get-Item "${{ github.workspace }}/installer-output/blender-animation-cinematics-4.2.23-nsis-setup.exe"
+          $dest = Join-Path $env:RUNNER_TEMP "Blender NSIS test with spaces"
+          # NSIS requires /D last and without quotes, including paths with spaces.
+          $p = Start-Process $setup.FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path "$dest/blender.exe")) { throw "NSIS install failed" }
+          & "$dest/blender.exe" -b --python-exit-code 1 --factory-startup --python "${{ github.workspace }}/tools/verify_runtime.py"
+          $runtimeExit = $LASTEXITCODE
+          $size = (Get-ChildItem $dest -File -Recurse | Measure-Object Length -Sum).Sum
+          # Verify an unrelated user-created file survives uninstall.
+          Set-Content "$dest/keep-user-file.txt" "user data preservation probe"
+          $p = Start-Process "$dest/uninstall.exe" -ArgumentList "/S _?=$dest" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$dest/blender.exe")) { throw "NSIS uninstall failed" }
+          if (!(Test-Path "$dest/keep-user-file.txt")) { throw "NSIS deleted unrelated file" }
+          $report = @{installer_bytes=$setup.Length; installed_bytes=$size; source_commit='${{ github.sha }}'; hardware='GitHub Windows runner, not physical Win10'; runtime_exit=$runtimeExit; unrelated_file_preserved=$true; cli_reference='https://nsis.sourceforge.io/Docs/Chapter3.html'}
+          $report | ConvertTo-Json | Set-Content "${{ github.workspace }}/installer-output/nsis-size-and-test-report.json"
+          if ($runtimeExit -ne 0) { throw "NSIS installed runtime test failed; size/uninstall evidence retained" }
+          $sw.Stop()
+          $priorTest = 0.0; if ($env:TEST_SECONDS) { $priorTest = [double]$env:TEST_SECONDS }
+          "TEST_SECONDS=$([math]::Round($priorTest + $sw.Elapsed.TotalSeconds,2))" | Add-Content -Path $env:GITHUB_ENV
+          $priorPackage = 0.0; if ($env:PACKAGE_SECONDS) { $priorPackage = [double]$env:PACKAGE_SECONDS }
+          "PACKAGE_SECONDS=$([math]::Round($priorPackage + $sw.Elapsed.TotalSeconds,2))" | Add-Content -Path $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-fork-windows-installer-test
+          path: ${{ github.workspace }}/installer-output/
+          retention-days: 3
+      - name: Save sccache directory (even after later failures)
+        if: always() && steps.sccache_setup.outputs.enabled == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\sccache-cache
+          key: windows-sccache-blender-4.2.23-msvc-vs2022-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Write build metrics and job summary
+        if: always()
+        shell: pwsh
+        run: |
+          $compile = if ($env:COMPILE_SECONDS) { [double]$env:COMPILE_SECONDS } else { $null }
+          $tests = if ($env:TEST_SECONDS) { [double]$env:TEST_SECONDS } else { $null }
+          $package = if ($env:PACKAGE_SECONDS) { [double]$env:PACKAGE_SECONDS } else { $null }
+          $hit = $null; $miss = $null; $hitRate = $null
+          $statsFile = "${{ github.workspace }}/sccache-after.txt"
+          if (Test-Path $statsFile) {
+            $stats = Get-Content $statsFile -Raw
+            $hm = [regex]::Match($stats, 'Cache hits(?: \(C/C\+\+\))?:\s*([0-9,]+)')
+            $mm = [regex]::Match($stats, 'Cache misses(?: \(C/C\+\+\))?:\s*([0-9,]+)')
+            if ($hm.Success) { $hit = [int64]($hm.Groups[1].Value -replace ',','') }
+            if ($mm.Success) { $miss = [int64]($mm.Groups[1].Value -replace ',','') }
+            if ($null -ne $hit -and $null -ne $miss -and ($hit + $miss) -gt 0) { $hitRate = [math]::Round(100.0 * $hit / ($hit + $miss),2) }
+          }
+          $metrics = [ordered]@{
+            source_commit = '${{ github.sha }}'
+            blender_version = '4.2.23'
+            sccache_enabled = ('${{ steps.sccache_setup.outputs.enabled }}' -eq 'true')
+            sccache_version = '0.20.1'
+            sccache_cache_size_cap = '5G'
+            sccache_cache_hits = $hit
+            sccache_cache_misses = $miss
+            sccache_hit_rate_percent = $hitRate
+            compile_install_seconds = $compile
+            test_seconds = $tests
+            package_seconds = $package
+            compile_step = '${{ steps.build_and_install.outcome }}'
+            runtime_tests_step = '${{ steps.full_runtime.outcome }}'
+            installer_test_step = '${{ steps.installer_test.outcome }}'
+            nsis_test_step = '${{ steps.nsis_test.outcome }}'
+          }
+          $metrics | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 "${{ github.workspace }}/windows-build-metrics.txt"
+          $summary = @(
+            '## Windows build metrics',
+            '',
+            "- sccache enabled: **$($metrics.sccache_enabled)** (v$($metrics.sccache_version))",
+            "- sccache C/C++ cache hits: **$hit**",
+            "- sccache C/C++ cache misses: **$miss**",
+            "- sccache hit rate: **$hitRate%**",
+            "- compile + install: **$compile seconds**",
+            "- tests (smoke, runtime and installer checks): **$tests seconds**",
+            "- packaging (portable archive and installers): **$package seconds**",
+            '',
+            'Missing duration values mean the corresponding step did not complete or did not reach its timing write.'
+          )
+          $summary | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-fork-windows-build-metrics
+          path: |
+            windows-build-metrics.txt
+            sccache-before.txt
+            sccache-after.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Require runtime and installer tests
+        if: steps.full_runtime.outcome != 'success' || steps.installer_test.outcome != 'success' || steps.nsis_test.outcome != 'success'
+        run: throw "Full acceptance smoke failed; inspect test logs and size report. Do not treat this artifact as ready."

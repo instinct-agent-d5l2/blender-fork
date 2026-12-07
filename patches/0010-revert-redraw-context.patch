@@ -1,0 +1,27 @@
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -30,8 +30,23 @@
+ 
+ 
+ def _fork_force_redraw():
++    # redraw_timer needs a real window context: from the revert timer the bare
++    # operator call silently no-ops, so override with the active window first.
+     try:
+-        bpy.ops.wm.redraw_timer(type='DRAW')
++        wm = bpy.context.window_manager
++        win = wm.windows[0] if wm.windows else None
++        kw = {}
++        if win is not None:
++            kw['window'] = win
++            scr = win.screen
++            if scr is not None:
++                kw['screen'] = scr
++                if scr.areas:
++                    kw['area'] = scr.areas[0]
++                    if scr.areas[0].regions:
++                        kw['region'] = scr.areas[0].regions[0]
++        with bpy.context.temp_override(**kw):
++            bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP')
+     except Exception:
+         pass
+ 

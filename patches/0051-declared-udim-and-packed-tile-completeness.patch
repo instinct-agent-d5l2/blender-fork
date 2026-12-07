@@ -1,0 +1,36 @@
+--- a/scripts/startup/fork_dependencies.py
++++ b/scripts/startup/fork_dependencies.py
+@@ -17,13 +17,32 @@
+         return (kind,name,'UNVERIFIED',path,'Pattern has '+str(len(matches))+' matching file(s); frame/tile completeness not checked')
+     return (kind,name,'FOUND' if os.path.isfile(path) else 'MISSING',path,'')
+ 
++def _image_row(image):
++    if image.source!='TILED':
++        return _file_row('Image',image.name,image.filepath,image,bool(image.packed_file) or bool(getattr(image,'packed_files',[])),image.source=='SEQUENCE')
++    # Validate the tiles declared in the project, never infer completeness from a glob.
++    tiles={tile.number for tile in image.tiles}
++    packed={p.tile_number for p in image.packed_files if p.packed_file and p.packed_file.size>0}
++    path=_path(image.filepath,image)
++    if not tiles:return ('Image',image.name,'UNVERIFIED',path,'No declared tiles')
++    if image.is_multiview:return ('Image',image.name,'UNVERIFIED',path,'Multiview tile completeness is not checked')
++    if tiles<=packed:return ('Image',image.name,'PACKED',path,'All '+str(len(tiles))+' declared tiles embedded')
++    if path.count('<UDIM>')+path.count('<UVTILE>')!=1:
++        return ('Image',image.name,'UNVERIFIED',path,'Exactly one UDIM/UVTILE token required')
++    missing=[]
++    for number in sorted(tiles-packed):
++        tilepath=path.replace('<UDIM>',str(number)).replace('<UVTILE>','u'+str((number-1001)%10+1)+'_v'+str((number-1001)//10+1))
++        if not os.path.isfile(tilepath):missing.append(str(number))
++    if missing:return ('Image',image.name,'MISSING',path,'Missing declared tile(s): '+', '.join(missing))
++    return ('Image',image.name,'FOUND',path,'All '+str(len(tiles))+' declared tiles available; undeclared UV coverage is not checked')
++
+ def _scan(scene):
+     rows=[]
+     for lib in bpy.data.libraries:
+         rows.append(_file_row('Library',lib.name,bpy.path.abspath(lib.filepath,library=lib.parent),None,bool(getattr(lib,'packed_file',None))))
+     for image in bpy.data.images:
+         if image.source in {'GENERATED','VIEWER'}:continue
+-        rows.append(_file_row('Image',image.name,image.filepath,image,bool(image.packed_file) or bool(getattr(image,'packed_files',[])),image.source in {'TILED','SEQUENCE'}))
++        rows.append(_image_row(image))
+     for sound in bpy.data.sounds:rows.append(_file_row('Sound',sound.name,sound.filepath,sound,bool(sound.packed_file)))
+     for font in bpy.data.fonts:
+         if font.filepath in {'<builtin>','Bfont',''}:continue

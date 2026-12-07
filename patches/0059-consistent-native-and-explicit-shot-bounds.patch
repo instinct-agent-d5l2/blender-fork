@@ -1,0 +1,22 @@
+--- a/scripts/startup/fork_features.py
++++ b/scripts/startup/fork_features.py
+@@ -290,7 +290,7 @@
+ 
+ # Shot metadata stays on Blender's native camera markers and saves in .blend.
+ def _shot_end(sc, marker):
+-    following = [m.frame for m in sc.timeline_markers if m.frame > marker.frame and m.camera]
++    following = [m.frame for m in sc.timeline_markers if m.frame > marker.frame and (m.camera or m.get('fork_shot', False))]
+     return int(marker.get('fork_end', min(following) - 1 if following else sc.frame_end))
+ 
+ def _unique_shot(sc, name):
+--- a/scripts/startup/fork_render_queue.py
++++ b/scripts/startup/fork_render_queue.py
+@@ -162,7 +162,7 @@
+         return {'FINISHED'}
+ 
+ def _shot_range(sc):
+-    shots=sorted([m for m in sc.timeline_markers if m.get('fork_shot',False)],key=lambda m:m.frame)
++    shots=sorted([m for m in sc.timeline_markers if m.camera or m.get('fork_shot',False)],key=lambda m:m.frame)
+     valid=[m for m in shots if m.frame<=sc.frame_current]
+     if not valid:raise ValueError('Place the playhead inside a shot first')
+     m=valid[-1]

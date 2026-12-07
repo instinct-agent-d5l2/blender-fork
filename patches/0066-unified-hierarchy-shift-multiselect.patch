@@ -1,0 +1,53 @@
+diff --git a/scripts/startup/fork_unified_hierarchy.py b/scripts/startup/fork_unified_hierarchy.py
+index fcc1ca0..cb1c5a5 100644
+--- a/scripts/startup/fork_unified_hierarchy.py
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -8,7 +8,7 @@ import bpy
+ from bpy.types import Operator, Panel
+ from bpy.props import StringProperty, BoolProperty, EnumProperty
+ 
+-MODULE_VERSION = 1
++MODULE_VERSION = 2
+ 
+ def _in_scope(context):
+     return bool(context.workspace and context.workspace.name.startswith(("Animation", "Cinematics")))
+@@ -71,7 +71,7 @@ def _draw_collection_tree(layout, context, collection, seen, depth=0):
+         op = row.operator("fork.unified_object_select", text="",
+                           icon="CHECKBOX_HLT" if ob.select_get() else "CHECKBOX_DEHLT")
+         op.name = ob.name
+-        op.extend = True
++        op.extend = False
+         row.label(text=("  " * depth) + ob.name,
+                   icon="OUTLINER_OB_MESH" if ob.type == "MESH" else "OBJECT_DATA")
+         hide = row.operator("fork.unified_visibility", text="",
+@@ -96,6 +96,10 @@ class FORK_OT_unified_object_select(Operator):
+     bl_options = {"INTERNAL"}
+     name: StringProperty()
+     extend: BoolProperty(default=False)
++    def invoke(self, context, event):
++        # Plain click replaces selection; Shift-click toggles an additional item.
++        self.extend = bool(event.shift)
++        return self.execute(context)
+     def execute(self, context):
+         ob = context.scene.objects.get(self.name)
+         if ob is None or ob.name not in context.view_layer.objects:
+@@ -140,6 +144,10 @@ class FORK_OT_unified_sequence_select(Operator):
+     kind: EnumProperty(items=[("SHOT", "Shot", ""), ("EVENT", "Event", ""), ("STRIP", "Strip", "")])
+     name: StringProperty()
+     extend: BoolProperty(default=False)
++    def invoke(self, context, event):
++        # Plain click replaces timeline selection; Shift-click extends/toggles it.
++        self.extend = bool(event.shift)
++        return self.execute(context)
+     def execute(self, context):
+         sc = context.scene
+         if self.kind in {"SHOT", "EVENT"}:
+@@ -198,7 +206,7 @@ class FORK_PT_unified_hierarchy(Panel):
+             op = row.operator("fork.unified_sequence_select", text="", icon="CHECKBOX_HLT" if selected else "CHECKBOX_DEHLT")
+             op.kind = kind
+             op.name = name
+-            op.extend = True
++            op.extend = False
+             icon = "CAMERA_DATA" if kind == "SHOT" else ("SOUND" if getattr(item, "type", "") == "SOUND" else "TIME")
+             row.label(text=f"{frame}: {name}", icon=icon)
+         layout.separator()

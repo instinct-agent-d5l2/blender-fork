@@ -1,0 +1,60 @@
+diff --git a/scripts/startup/fork_motion_tools.py b/scripts/startup/fork_motion_tools.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_motion_tools.py
+@@ -0,0 +1,55 @@
++"""Expose preserved native motion tools beside the animation viewport/curves."""
++import bpy
++from bpy.types import Panel,Operator
++from bpy.props import IntProperty,BoolProperty
++
++class FORK_OT_bake_motion(Operator):
++    bl_idname='fork.bake_motion';bl_label='Bake Evaluated Motion';bl_options={'REGISTER','UNDO'}
++    bl_description='Bake a separate Action. Keep constraints and source actions; no automatic cleanup'
++    start:IntProperty(name='Start',default=1)
++    end:IntProperty(name='End',default=250)
++    step:IntProperty(name='Step',default=1,min=1)
++    def invoke(self,context,event):
++        self.start=context.scene.frame_start;self.end=context.scene.frame_end
++        return context.window_manager.invoke_props_dialog(self,width=420)
++    def draw(self,context):
++        for name in ('start','end','step'):self.layout.prop(self,name)
++        self.layout.label(text='New Action. Source constraints and NLA remain.')
++        self.layout.label(text='Review NLA influence before playback.')
++    def execute(self,context):
++        if self.start>self.end:self.report({'ERROR'},'Start is after end');return {'CANCELLED'}
++        if not context.object:self.report({'ERROR'},'Select an object or pose rig');return {'CANCELLED'}
++        try:return bpy.ops.nla.bake(frame_start=self.start,frame_end=self.end,step=self.step,only_selected=True,visual_keying=True,clear_constraints=False,clear_parents=False,use_current_action=False,clean_curves=False,bake_types={'POSE'} if context.object.mode=='POSE' else {'OBJECT'})
++        except Exception as e:self.report({'ERROR'},'Bake failed: '+str(e));return {'CANCELLED'}
++
++class FORK_PT_motion_tools(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Motion Tools'
++    @classmethod
++    def poll(cls,context):return context.object is not None
++    def draw(self,context):
++        col=self.layout
++        if context.object.mode=='POSE':
++            col.label(text='Selected pose bones')
++            op=col.operator('pose.paths_calculate',text='Calculate Motion Trails');op.range='SCENE';op.display_type='RANGE';op.bake_location='HEADS'
++            op=col.operator('pose.paths_clear',text='Clear Selected Trails');op.only_selected=True
++        elif context.object.mode=='OBJECT':
++            col.label(text='Selected objects')
++            op=col.operator('object.paths_calculate',text='Calculate Motion Trails');op.range='SCENE';op.display_type='RANGE'
++            op=col.operator('object.paths_clear',text='Clear Selected Trails');op.only_selected=True
++        col.operator('fork.bake_motion')
++        col.label(text='Uses native Blender animation data.')
++
++class FORK_PT_curve_tools(Panel):
++    bl_space_type='GRAPH_EDITOR';bl_region_type='UI';bl_category='Animation';bl_label='Curve Simplification'
++    def draw(self,context):
++        col=self.layout;col.label(text='Selected keys on visible curves.')
++        col.operator_context='INVOKE_DEFAULT'
++        op=col.operator('graph.decimate',text='Decimate by Error');op.mode='ERROR';op.remove_error_margin=.001
++        col.label(text='Use Undo if the motion changes.')
++
++classes=(FORK_OT_bake_motion,FORK_PT_motion_tools,FORK_PT_curve_tools)
++def register():
++    if getattr(bpy,'_fork_motion_tools_registered',False):return
++    for cls in classes:bpy.utils.register_class(cls)
++    bpy._fork_motion_tools_registered=True
++register()

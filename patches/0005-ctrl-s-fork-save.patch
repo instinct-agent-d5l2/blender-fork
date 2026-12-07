@@ -1,0 +1,13 @@
+diff --git a/scripts/presets/keyconfig/keymap_data/blender_default.py b/scripts/presets/keyconfig/keymap_data/blender_default.py
+index 34a745d..74e52be 100644
+--- a/scripts/presets/keyconfig/keymap_data/blender_default.py
++++ b/scripts/presets/keyconfig/keymap_data/blender_default.py
+@@ -692,7 +692,7 @@ def km_window(params):
+         op_menu("TOPBAR_MT_file_new", {"type": 'N', "value": 'PRESS', "ctrl": True}),
+         op_menu("TOPBAR_MT_file_open_recent", {"type": 'O', "value": 'PRESS', "shift": True, "ctrl": True}),
+         ("wm.open_mainfile", {"type": 'O', "value": 'PRESS', "ctrl": True}, None),
+-        ("wm.save_mainfile", {"type": 'S', "value": 'PRESS', "ctrl": True}, None),
++        ("fork.save_mainfile", {"type": 'S', "value": 'PRESS', "ctrl": True}, None),
+         ("wm.save_as_mainfile", {"type": 'S', "value": 'PRESS', "shift": True, "ctrl": True}, None),
+         ("wm.save_mainfile",
+          {"type": 'S', "value": 'PRESS', "ctrl": True, "alt": True},

@@ -1,0 +1,233 @@
+--- a/scripts/startup/fork_features.py
++++ b/scripts/startup/fork_features.py
+@@ -0,0 +1,230 @@
++# FORK: fork feature layer (brief 4/5) - animation/cinematic diagnostics
++# (CHECK button) and the sequencer Shot Manager. Marker for CI smoke tests.
++FORK_FEATURES = True
++
++import os
++import bpy
++from bpy.types import Operator, Panel
++from bpy.props import StringProperty, IntProperty
++
++_ALREADY = getattr(bpy, "_fork_features_registered", False)
++
++# ---------------------------------------------------------------- feature 1:
++# Diagnostics (brief 4 "Animation Diagnostics" + 5 "Cinematic Diagnostics").
++
++_TARGET_CONSTRAINTS = {'COPY_LOCATION', 'COPY_ROTATION', 'COPY_SCALE', 'COPY_TRANSFORMS',
++                       'TRACK_TO', 'DAMPED_TRACK', 'LOCKED_TRACK', 'CHILD_OF', 'FOLLOW_PATH',
++                       'CLAMP_TO', 'IK', 'SPLINE_IK', 'SHRINKWRAP', 'PIVOT', 'FOLLOW_TRACK',
++                       'CAMERA_SOLVER', 'OBJECT_SOLVER', 'STRETCH_TO', 'ACTION', 'ARMATURE'}
++
++def _animation_diagnostics():
++    issues = []
++    for ob in bpy.data.objects:
++        if ob.type == 'ARMATURE' and len(ob.data.bones) == 0:
++            issues.append("Invalid rig: armature '%s' has no bones" % ob.name)
++        for c in getattr(ob, 'constraints', []):
++            if c.type in _TARGET_CONSTRAINTS and getattr(c, 'target', None) is None:
++                issues.append("Broken constraint: %s.%s (%s) has no target" % (ob.name, c.name, c.type))
++        if ob.animation_data and ob.animation_data.action is None and not ob.animation_data.nla_tracks:
++            pass  # animated-once objects are fine; only explicit problems are reported
++    for act in bpy.data.actions:
++        for fc in act.fcurves:
++            pts = fc.keyframe_points
++            if len(pts) < 2:
++                continue
++            for m in fc.modifiers:
++                if m.type == 'CYCLES':
++                    a, b = pts[0].co[1], pts[-1].co[1]
++                    if abs(a - b) > 1e-4:
++                        issues.append("Incorrect looping: action '%s' channel %s[%d] start %.3f != end %.3f"
++                                      % (act.name, fc.data_path, fc.array_index, a, b))
++            # discontinuous motion: value jump > 20x the median step
++            vals = [p.co[1] for p in pts]
++            steps = sorted(abs(vals[i + 1] - vals[i]) for i in range(len(vals) - 1))
++            med = steps[len(steps) // 2] if steps else 0.0
++            if med > 1e-8:
++                for i in range(len(vals) - 1):
++                    if abs(vals[i + 1] - vals[i]) > 20.0 * med and abs(vals[i + 1] - vals[i]) > 1.0:
++                        issues.append("Discontinuous motion: action '%s' channel %s jumps %.2f at frame %d"
++                                      % (act.name, fc.data_path, abs(vals[i + 1] - vals[i]), int(pts[i].co[0])))
++                        break
++    # Not yet detectable: foot sliding and jitter need sampled motion analysis - reported honestly.
++    return issues
++
++def _cinematic_diagnostics():
++    issues = []
++    sc = bpy.context.scene
++    if sc.camera is None:
++        issues.append("Missing camera: scene has no active camera")
++    markers = list(sc.timeline_markers)
++    for m in markers:
++        if m.camera is None:
++            issues.append("Missing shot assignment: marker '%s' (frame %d) has no camera" % (m.name, m.frame))
++    seq = getattr(sc, 'sequence_editor', None)
++    if seq:
++        for strip in seq.sequences_all:
++            if strip.type == 'SOUND':
++                snd = getattr(strip, 'sound', None)
++                if snd is None:
++                    issues.append("Missing audio: sound strip '%s' has no sound datablock" % strip.name)
++                elif not os.path.exists(bpy.path.abspath(snd.filepath)):
++                    issues.append("Missing audio: '%s' file not found (%s)" % (strip.name, snd.filepath))
++            elif strip.type in {'MOVIE', 'IMAGE'}:
++                try:
++                    fn = strip.elements[0].filename
++                    base = bpy.path.abspath(strip.directory)
++                    if fn and not os.path.exists(os.path.join(base, fn)):
++                        issues.append("Missing asset: strip '%s' file not found (%s)" % (strip.name, fn))
++                except Exception:
++                    pass
++            if strip.frame_final_end > sc.frame_end:
++                issues.append("Sequence continuity: strip '%s' (ends %d) extends past scene end %d"
++                              % (strip.name, int(strip.frame_final_end), sc.frame_end))
++    # Not yet detectable: dropped frames and audio sync drift need playback analysis - reported honestly.
++    return issues
++
++class FORK_OT_diagnostics(Operator):
++    bl_idname = "fork.diagnostics"
++    bl_label = "Run Diagnostics"
++    bl_description = "Check the project for common animation and cinematic problems"
++
++    def execute(self, context):
++        ws = context.workspace.name
++        issues = _cinematic_diagnostics() if ws == 'Cinematics' else _animation_diagnostics()
++        self._issues = issues
++        if issues:
++            self.report({'WARNING'}, "%d problem(s) found - see Check popup" % len(issues))
++        else:
++            self.report({'INFO'}, "No problems found")
++        return context.window_manager.invoke_popup(self, width=420) if True else {'FINISHED'}
++
++    def draw(self, context):
++        col = self.layout.column(align=True)
++        ws = context.workspace.name
++        col.label(text="Diagnostics - %s workspace" % ws, icon='VIEWZOOM')
++        issues = getattr(self, "_issues", [])
++        if not issues:
++            col.label(text="No problems found.", icon='CHECKMARK')
++        else:
++            for line in issues[:30]:
++                col.label(text=line, icon='ERROR')
++            if len(issues) > 30:
++                col.label(text="... and %d more" % (len(issues) - 30))
++        col.label(text="Not checked yet: foot sliding, jitter, dropped frames, audio sync drift.")
++
++def _draw_topbar_check(self, context):
++    if getattr(context.region, 'alignment', 'LEFT') != 'RIGHT':
++        return
++    self.layout.operator("fork.diagnostics", text="CHECK", icon='VIEWZOOM')
++
++# ---------------------------------------------------------------- feature 4:
++# Shot Manager (brief 5) - sequencer sidebar panel backed by camera markers.
++
++class FORK_OT_shot_add(Operator):
++    bl_idname = "fork.shot_add"
++    bl_label = "Add Shot"
++    bl_description = "Add a shot marker at the current frame bound to the active camera"
++
++    def execute(self, context):
++        sc = context.scene
++        n = len(sc.timeline_markers) + 1
++        m = sc.timeline_markers.new("SHOT_%02d" % n, frame=sc.frame_current)
++        m.camera = sc.camera
++        return {'FINISHED'}
++
++class FORK_OT_shot_jump(Operator):
++    bl_idname = "fork.shot_jump"
++    bl_label = "Jump to Shot"
++    marker: StringProperty(default="")
++
++    def execute(self, context):
++        sc = context.scene
++        m = sc.timeline_markers.get(self.marker)
++        if m is None:
++            return {'CANCELLED'}
++        sc.frame_set(m.frame)
++        if m.camera is not None:
++            sc.camera = m.camera
++        return {'FINISHED'}
++
++class FORK_OT_shot_bind_camera(Operator):
++    bl_idname = "fork.shot_bind_camera"
++    bl_label = "Bind Active Camera"
++    marker: StringProperty(default="")
++
++    def execute(self, context):
++        sc = context.scene
++        m = sc.timeline_markers.get(self.marker)
++        if m is not None:
++            m.camera = sc.camera
++        return {'FINISHED'}
++
++class FORK_OT_shot_remove(Operator):
++    bl_idname = "fork.shot_remove"
++    bl_label = "Remove Shot"
++    marker: StringProperty(default="")
++
++    def execute(self, context):
++        sc = context.scene
++        m = sc.timeline_markers.get(self.marker)
++        if m is not None:
++            sc.timeline_markers.remove(m)
++        return {'FINISHED'}
++
++class FORK_PT_shot_manager(Panel):
++    bl_space_type = 'SEQUENCE_EDITOR'
++    bl_region_type = 'UI'
++    bl_category = "Shots"
++    bl_label = "Shot Manager"
++
++    def draw(self, context):
++        layout = self.layout
++        sc = context.scene
++        layout.operator("fork.shot_add", icon='ADD')
++        markers = sorted(sc.timeline_markers, key=lambda m: m.frame)
++        if not markers:
++            layout.label(text="No shots yet.")
++        for i, m in enumerate(markers):
++            end = markers[i + 1].frame if i + 1 < len(markers) else sc.frame_end
++            box = layout.box()
++            row = box.row(align=True)
++            op = row.operator("fork.shot_jump", text=m.name, icon='CAMERA_DATA')
++            op.marker = m.name
++            row.label(text="f%d (%df)" % (m.frame, max(0, end - m.frame)))
++            row = box.row(align=True)
++            row.label(text="Cam: %s" % (m.camera.name if m.camera else "-"))
++            op = row.operator("fork.shot_bind_camera", text="", icon='LINKED')
++            op.marker = m.name
++            op = row.operator("fork.shot_remove", text="", icon='X')
++            op.marker = m.name
++
++# ---------------------------------------------------------------- register
++
++_CLASSES = (FORK_OT_diagnostics,
++            FORK_OT_shot_add, FORK_OT_shot_jump, FORK_OT_shot_bind_camera,
++            FORK_OT_shot_remove, FORK_PT_shot_manager)
++
++def _append_header_draws():
++    # Editor header RNA types do not exist yet when scripts/startup runs, so
++    # these appends must be deferred until the UI types are registered.
++    if hasattr(bpy.types, 'TOPBAR_HT_upper_bar'):
++        bpy.types.TOPBAR_HT_upper_bar.append(_draw_topbar_check)
++        return None
++    return 0.5
++
++def register():
++    global _ALREADY
++    if _ALREADY:
++        return
++    for cls in _CLASSES:
++        bpy.utils.register_class(cls)
++    bpy._fork_features_registered = True
++    _ALREADY = True
++    bpy.app.timers.register(_append_header_draws, first_interval=0.5)
++
++def unregister():
++    for cls in reversed(_CLASSES):
++        bpy.utils.unregister_class(cls)
++
++if not _ALREADY:
++    register()

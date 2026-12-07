@@ -1,0 +1,84 @@
+diff --git a/scripts/startup/fork_onion_skin.py b/scripts/startup/fork_onion_skin.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_onion_skin.py
+@@ -0,0 +1,79 @@
++"""Explicit evaluated-mesh onion snapshots. Source data stays untouched."""
++import bpy
++from bpy.types import Operator,Panel
++from bpy.props import IntProperty
++
++def _clear(scene):
++    # Remove only snapshots tagged by this tool in its dedicated scene collection.
++    collections=[c for c in scene.collection.children if c.get('fork_onion_collection')]
++    for col in collections:
++        for ob in list(col.objects):
++            if not ob.get('fork_onion_snapshot'):continue
++            mesh=ob.data;bpy.data.objects.remove(ob,do_unlink=True)
++            if mesh and mesh.users==0:bpy.data.meshes.remove(mesh)
++        if len(col.objects)==0 and len(col.children)==0:bpy.data.collections.remove(col)
++
++def _capture(context,before,after,step):
++    if before<0 or after<0 or before+after<1 or before+after>12 or step<1:raise ValueError('Choose 1-12 snapshots and a positive frame step')
++    sc=context.scene;original=sc.frame_current;sub=sc.frame_subframe
++    sources=[o for o in context.selected_objects if o.type=='MESH' and not o.get('fork_onion_snapshot')]
++    if not sources:raise ValueError('Select mesh objects. Rig deformation is evaluated through their mesh modifiers')
++    if len(sources)*(before+after)>60:raise ValueError('Limit is 60 mesh snapshots. Select fewer objects or frames')
++    frames=[original+i*step for i in range(-before,after+1) if i]
++    # Construct new snapshots first so a failed evaluation preserves previous ghosts.
++    made=[];col=None
++    try:
++        for frame in frames:
++            sc.frame_set(frame,subframe=sub);dg=context.evaluated_depsgraph_get()
++            for source in sources:
++                evaluated=source.evaluated_get(dg)
++                mesh=bpy.data.meshes.new_from_object(evaluated,preserve_all_data_layers=False,depsgraph=dg)
++                ob=bpy.data.objects.new('Onion '+source.name+' f'+str(frame),mesh);made.append(ob)
++                ob.matrix_world=evaluated.matrix_world.copy();ob['fork_onion_snapshot']=True;ob['fork_onion_source']=source.name;ob['fork_onion_frame']=frame
++                ob.display_type='WIRE';ob.show_in_front=True;ob.hide_render=True;ob.hide_select=True
++                ob.color=(0.2,0.45,1,0.3) if frame<original else (1,0.35,0.15,0.3)
++        _clear(sc)
++        col=bpy.data.collections.new('Onion snapshots');col['fork_onion_collection']=True;sc.collection.children.link(col)
++        for ob in made:col.objects.link(ob)
++    except Exception:
++        for ob in made:
++            mesh=ob.data;bpy.data.objects.remove(ob,do_unlink=True)
++            if mesh and mesh.users==0:bpy.data.meshes.remove(mesh)
++        if col and len(col.objects)==0:bpy.data.collections.remove(col)
++        raise
++    finally:sc.frame_set(original,subframe=sub)
++    return made
++
++class FORK_OT_onion_capture(Operator):
++    bl_idname='fork.onion_capture';bl_label='Capture Mesh Onion Skins';bl_options={'REGISTER','UNDO'}
++    before:IntProperty(name='Frames before',default=2,min=0,max=6)
++    after:IntProperty(name='Frames after',default=2,min=0,max=6)
++    step:IntProperty(name='Frame step',default=3,min=1,max=100)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=420)
++    def draw(self,context):
++        for key in ('before','after','step'):self.layout.prop(self,key)
++        self.layout.label(text='Selected meshes, evaluated deformation.')
++        self.layout.label(text='Static wire snapshots; excluded from render.')
++    def execute(self,context):
++        try:made=_capture(context,self.before,self.after,self.step)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},str(len(made))+' mesh snapshots. Recapture after animation edits')
++        return {'FINISHED'}
++
++class FORK_OT_onion_clear(Operator):
++    bl_idname='fork.onion_clear';bl_label='Clear Onion Skins';bl_options={'REGISTER','UNDO'}
++    def execute(self,context):_clear(context.scene);return {'FINISHED'}
++
++class FORK_PT_onion_skin(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Mesh Onion Skins'
++    def draw(self,context):
++        self.layout.operator('fork.onion_capture',icon='MESH_DATA')
++        self.layout.operator('fork.onion_clear',icon='TRASH')
++        self.layout.label(text='Static evaluated-mesh snapshots.')
++        self.layout.label(text='Recapture after edits.')
++
++def register():
++    if getattr(bpy,'_fork_onion_registered',False):return
++    for c in (FORK_OT_onion_capture,FORK_OT_onion_clear,FORK_PT_onion_skin):bpy.utils.register_class(c)
++    bpy._fork_onion_registered=True
++register()

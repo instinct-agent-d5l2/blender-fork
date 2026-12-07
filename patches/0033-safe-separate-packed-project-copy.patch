@@ -1,0 +1,73 @@
+diff --git a/scripts/startup/fork_project_package.py b/scripts/startup/fork_project_package.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_project_package.py
+@@ -0,0 +1,68 @@
++"""Separate packed project copies. Never pack or relink the user's open file."""
++import bpy,os,tempfile,subprocess,shutil
++from bpy.types import Operator
++from bpy.props import StringProperty
++from bpy_extras.io_utils import ExportHelper
++
++def _preflight(scene):
++    from fork_dependencies import _scan
++    rows=_scan(scene)
++    # Validate all scenes, not just the current scene's sequencer.
++    for other in bpy.data.scenes:
++        if other!=scene:rows+=_scan(other)
++    bad=[r for r in rows if r[2] in {'MISSING','UNVERIFIED'} or (r[2]!='PACKED' and r[0] not in {'Image','Sound','Font'})]
++    if bad:raise ValueError('Cannot make a verified packed copy: '+', '.join(r[0]+': '+r[1] for r in bad[:5])+'. Use File Dependencies for details')
++    return rows
++
++def _package(scene,destination):
++    destination=os.path.realpath(destination)
++    if not destination.lower().endswith('.blend'):raise ValueError('Use a .blend destination')
++    if os.path.lexists(destination):raise ValueError('Destination exists. Choose a new name; existing files are never overwritten')
++    parent=os.path.dirname(destination)
++    if not os.path.isdir(parent):raise ValueError('Choose an existing destination folder')
++    _preflight(scene)
++    original=bpy.data.filepath;dirty=bpy.data.is_dirty
++    work=tempfile.mkdtemp(prefix='fork-packed-')
++    try:
++        source=os.path.join(work,'snapshot.blend');packed=os.path.join(work,'packed.blend')
++        result=bpy.ops.wm.save_as_mainfile(filepath=source,copy=True,relative_remap=True,check_existing=False)
++        if result!={'FINISHED'}:raise RuntimeError('Could not save the packaging snapshot')
++        if bpy.data.filepath!=original or bpy.data.is_dirty!=dirty:raise RuntimeError('Open-project state changed unexpectedly')
++        code="import bpy;from fork_dependencies import _scan;bpy.ops.file.pack_all();bad=[r for s in bpy.data.scenes for r in _scan(s) if r[2]!='PACKED'];assert not bad,repr(bad);bpy.ops.wm.save_as_mainfile(filepath="+repr(packed)+",check_existing=False);print('PACKED_COPY_VERIFIED',flush=True)"
++        proc=subprocess.run([bpy.app.binary_path,'-b',source,'--disable-autoexec','--python-exit-code','1','--python-expr',code],capture_output=True,text=True,timeout=180)
++        if proc.returncode!=0 or 'PACKED_COPY_VERIFIED' not in proc.stdout or not os.path.isfile(packed):raise RuntimeError('Background packing failed. Original project and destination were not changed')
++        # Exclusive creation avoids clobbering a destination created during packing.
++        try:
++            with open(destination,'xb') as out,open(packed,'rb') as inp:shutil.copyfileobj(inp,out)
++        except FileExistsError:raise ValueError('Destination appeared during packing; it was not overwritten')
++        except Exception:
++            if os.path.exists(destination):os.unlink(destination)
++            raise
++        return os.path.getsize(destination)
++    finally:shutil.rmtree(work,ignore_errors=True)
++
++class FORK_OT_project_packed_copy(Operator,ExportHelper):
++    bl_idname='fork.project_packed_copy';bl_label='Create Packed Project Copy'
++    filename_ext='.blend';filter_glob:StringProperty(default='*.blend',options={'HIDDEN'})
++    def draw(self,context):
++        self.layout.label(text='Separate copy. Open project is untouched.')
++        self.layout.label(text='Images, sounds and fonts only.')
++        self.layout.label(text='Other media and linked files must be resolved first.')
++        self.layout.label(text='Known native references only, not add-on dependencies.')
++        self.layout.label(text='May take up to three minutes.')
++    def execute(self,context):
++        try:size=_package(context.scene,self.filepath)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Packed copy created (known native references): '+str(size)+' bytes')
++        return {'FINISHED'}
++
++def _menu(self,context):self.layout.operator('fork.project_packed_copy',icon='PACKAGE')
++def _install():
++    if not hasattr(bpy.types,'TOPBAR_MT_file'):return .1
++    bpy.types.TOPBAR_MT_file.append(_menu);return None
++
++def register():
++    if getattr(bpy,'_fork_project_package_registered',False):return
++    bpy.utils.register_class(FORK_OT_project_packed_copy);bpy.app.timers.register(_install,first_interval=.1)
++    bpy._fork_project_package_registered=True
++register()

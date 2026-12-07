@@ -1,0 +1,77 @@
+From: GPT code review
+Subject: [PATCH 0068] Disambiguate duplicate timeline marker names in unified hierarchy
+
+Timeline marker names are not unique. Carry the marker's current collection
+index plus name/frame validation from the UI row, and reject ambiguous legacy
+name-only calls rather than selecting the wrong marker. Bump module version.
+
+--- a/scripts/startup/fork_unified_hierarchy.py
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -1,4 +1,4 @@
+-"""Unified left-side hierarchy for the Animation and Cinematics workspaces.
++"""Shared Scene + Sequence panel for the Animation and Cinematics workspaces.
+ 
+ Uses native Blender objects, timeline markers and sequence strips. Asset Browser
+ placement remains Blender's native drop behavior; this module does not attempt
+@@ -6,9 +6,9 @@
+ """
+ import bpy
+ from bpy.types import Operator, Panel
+-from bpy.props import StringProperty, BoolProperty, EnumProperty
+-
+-MODULE_VERSION = 3
++from bpy.props import StringProperty, BoolProperty, EnumProperty, IntProperty
++
++MODULE_VERSION = 4
+ 
+ def _in_scope(context):
+     return bool(context.workspace and context.workspace.name.startswith(("Animation", "Cinematics")))
+@@ -144,6 +144,11 @@
+     kind: EnumProperty(items=[("SHOT", "Shot", ""), ("EVENT", "Event", ""), ("STRIP", "Strip", "")])
+     name: StringProperty()
+     extend: BoolProperty(default=False)
++    # UI rows carry an index plus name/frame validation. The index disambiguates
++    # legal duplicate marker names; validation prevents a stale row selecting a
++    # different marker after the collection changes.
++    marker_index: IntProperty(default=-1, min=-1)
++    marker_frame: IntProperty(default=0)
+     def invoke(self, context, event):
+         # Plain click replaces timeline selection; Shift-click extends/toggles it.
+         self.extend = bool(event.shift)
+@@ -151,9 +156,21 @@
+     def execute(self, context):
+         sc = context.scene
+         if self.kind in {"SHOT", "EVENT"}:
+-            item = sc.timeline_markers.get(self.name)
++            markers = list(sc.timeline_markers)
++            if self.marker_index >= 0:
++                if self.marker_index >= len(markers):
++                    item = None
++                else:
++                    candidate = markers[self.marker_index]
++                    item = candidate if candidate.name == self.name and candidate.frame == self.marker_frame else None
++            else:
++                matches = [marker for marker in markers if marker.name == self.name]
++                item = matches[0] if len(matches) == 1 else None
++                if len(matches) > 1:
++                    self.report({"ERROR"}, "Marker name is ambiguous; select it from the hierarchy")
++                    return {"CANCELLED"}
+             if item is None:
+-                self.report({"ERROR"}, "Timeline marker no longer exists")
++                self.report({"ERROR"}, "Timeline marker no longer exists or its row is stale")
+                 return {"CANCELLED"}
+             if not self.extend:
+                 for marker in sc.timeline_markers:
+@@ -208,6 +225,12 @@
+             op.kind = kind
+             op.name = name
+             op.extend = False
++            if kind in {"SHOT", "EVENT"}:
++                op.marker_index = next(
++                    index for index, marker in enumerate(sc.timeline_markers)
++                    if marker.as_pointer() == item.as_pointer()
++                )
++                op.marker_frame = frame
+             icon = "CAMERA_DATA" if kind == "SHOT" else ("SOUND" if getattr(item, "type", "") == "SOUND" else "TIME")
+             row.label(text=f"{frame}: {name}", icon=icon)
+         layout.separator()

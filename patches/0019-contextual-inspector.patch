@@ -1,0 +1,174 @@
+diff --git a/scripts/startup/fork_inspector.py b/scripts/startup/fork_inspector.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_inspector.py
+@@ -0,0 +1,169 @@
++# Common controls first; native Properties tabs remain the advanced fallback.
++import bpy
++from bpy.types import Panel,Operator
++from bpy.props import EnumProperty
++
++class FORK_OT_inspector_section(Operator):
++    bl_idname='fork.inspector_section'
++    bl_label='Open Native Properties'
++    section:EnumProperty(items=[(s,s.title(),'') for s in ('OBJECT','DATA','BONE','BONE_CONSTRAINT','CONSTRAINT','MATERIAL','RENDER','WORLD','SCENE')])
++    def execute(self,context):
++        space=context.space_data
++        if not space or space.type!='PROPERTIES':
++            self.report({'ERROR'},'Use this control in the Properties inspector')
++            return {'CANCELLED'}
++        try:space.context=self.section
++        except (TypeError,ValueError):
++            self.report({'ERROR'},'That properties section is not available for this selection')
++            return {'CANCELLED'}
++        return {'FINISHED'}
++
++
++class FORK_OT_preview_camera(Operator):
++    bl_idname='fork.preview_camera'
++    bl_label='Preview Selected Camera'
++    bl_description='Show this camera in the scene view, without enabling camera-to-view movement'
++    def execute(self,context):
++        ob=context.object
++        if not ob or ob.type!='CAMERA':
++            self.report({'ERROR'},'Select a camera first')
++            return {'CANCELLED'}
++        areas=[a for a in context.window.screen.areas if a.type=='VIEW_3D']
++        if not areas:
++            self.report({'ERROR'},'This workspace has no 3D viewport')
++            return {'CANCELLED'}
++        context.scene.camera=ob
++        for area in areas:
++            area.spaces.active.region_3d.view_perspective='CAMERA'
++            area.tag_redraw()
++        return {'FINISHED'}
++
++
++def _rotation(layout,data):
++    if data.rotation_mode=='QUATERNION':layout.prop(data,'rotation_quaternion',text='Rotation')
++    elif data.rotation_mode=='AXIS_ANGLE':layout.prop(data,'rotation_axis_angle',text='Rotation')
++    else:layout.prop(data,'rotation_euler',text='Rotation')
++
++
++def _open(layout,section,text):
++    op=layout.operator('fork.inspector_section',text=text)
++    op.section=section
++
++
++class FORK_PT_inspector(Panel):
++    bl_space_type='PROPERTIES'
++    bl_region_type='WINDOW'
++    bl_context='object'
++    bl_label='Inspector'
++    bl_order=-1000
++    @classmethod
++    def poll(cls,context):return context.object is not None
++    def draw(self,context):
++        layout=self.layout
++        ob=context.object
++        layout.use_property_split=True
++        layout.use_property_decorate=True
++        layout.label(text=ob.name,icon='OBJECT_DATA')
++        bone=context.active_pose_bone if ob.type=='ARMATURE' else None
++        target=bone or ob
++        if bone:layout.label(text='Pose: '+bone.name,icon='BONE_DATA')
++        layout.prop(target,'location',text='Position')
++        _rotation(layout,target)
++        layout.prop(target,'scale')
++        if ob.type=='CAMERA':
++            data=ob.data
++            layout.separator()
++            layout.prop(data,'type',text='Camera')
++            if data.type=='ORTHO':layout.prop(data,'ortho_scale',text='Ortho scale')
++            elif data.type=='PERSP':layout.prop(data,'lens',text='Lens (mm)')
++            layout.prop(data.dof,'use_dof',text='Depth of field')
++            sub=layout.column();sub.enabled=data.dof.use_dof
++            sub.prop(data.dof,'focus_object',text='Focus')
++            if data.dof.focus_object is None:sub.prop(data.dof,'focus_distance',text='Distance')
++            sub.prop(data.dof,'aperture_fstop',text='Aperture')
++            layout.operator('fork.preview_camera',text='Preview selected camera',icon='CAMERA_DATA')
++            _open(layout,'DATA','All camera settings')
++        elif ob.type=='LIGHT':
++            layout.separator()
++            layout.prop(ob.data,'type',text='Light')
++            layout.prop(ob.data,'color')
++            layout.prop(ob.data,'energy',text='Power')
++            _open(layout,'DATA','All light settings')
++        elif ob.type=='ARMATURE':
++            layout.separator()
++            layout.prop(ob.data,'pose_position',text='Rig display')
++            if bone:_open(layout,'BONE','Bone settings')
++            _open(layout,'DATA','Rig settings')
++        elif ob.type=='MESH':
++            keys=ob.data.shape_keys
++            if keys and len(keys.key_blocks)>1:
++                box=layout.box();box.label(text='Facial / shape controls')
++                for key in list(keys.key_blocks)[1:9]:box.prop(key,'value',text=key.name)
++                if len(keys.key_blocks)>9:box.label(text='More shape keys in Mesh settings')
++                if keys.animation_data:box.prop(keys.animation_data,'action',text='Face action')
++            _open(layout,'DATA','Mesh and shape-key settings')
++        constraints=target.constraints
++        if constraints:
++            box=layout.box();box.label(text='Constraints')
++            for c in list(constraints)[:6]:
++                row=box.row();row.label(text=c.name);row.prop(c,'influence',text='')
++            _open(layout,'BONE_CONSTRAINT' if bone else 'CONSTRAINT','All bone constraints' if bone else 'All object constraints')
++        if ob.type=='MESH':_open(layout,'MATERIAL','Materials and shaders')
++        if ob.animation_data:
++            box=layout.box();box.label(text='Animation')
++            box.prop(ob.animation_data,'action',text='Action')
++            box.prop(ob.animation_data,'action_blend_type',text='Blend')
++            box.prop(ob.animation_data,'action_influence',text='Influence')
++            box.prop(ob.animation_data,'use_nla',text='Use NLA')
++        row=layout.row();row.use_property_split=False
++        row.prop(ob,'hide_render',text='Hide in render')
++        row=layout.row();row.use_property_split=False
++        row.prop(ob,'hide_viewport',text='Hide in viewport')
++        if context.workspace.name.startswith('Cinematics'):
++            editor=context.scene.sequence_editor
++            strip=editor.active_strip if editor else None
++            if strip:
++                box=layout.box();box.label(text='Selected strip: '+strip.name)
++                box.prop(strip,'mute')
++                box.prop(strip,'channel')
++                box.prop(strip,'frame_start',text='Start frame')
++                if strip.type=='SOUND':
++                    box.prop(strip,'volume')
++                    box.prop(strip,'pan')
++        layout.label(text='More native object panels below')
++
++
++class FORK_PT_inspector_output(Panel):
++    bl_space_type='PROPERTIES'
++    bl_region_type='WINDOW'
++    bl_context='object'
++    bl_parent_id='FORK_PT_inspector'
++    bl_label='Render and Output'
++    bl_options={'DEFAULT_CLOSED'}
++    def draw(self,context):
++        layout=self.layout;sc=context.scene;r=sc.render
++        layout.use_property_split=True
++        layout.prop(r,'engine')
++        layout.prop(r,'resolution_x',text='Width')
++        layout.prop(r,'resolution_y',text='Height')
++        layout.prop(r,'resolution_percentage',text='Scale %')
++        layout.prop(r,'fps',text='FPS')
++        layout.prop(r,'fps_base',text='FPS base')
++        layout.prop(sc,'frame_start')
++        layout.prop(sc,'frame_end')
++        layout.prop(r.image_settings,'file_format',text='Format')
++        layout.prop(r,'filepath',text='Output')
++        _open(layout,'RENDER','All render settings')
++        _open(layout,'WORLD','World and environment')
++        _open(layout,'SCENE','Scene settings')
++
++_CLASSES=(FORK_OT_inspector_section,FORK_OT_preview_camera,FORK_PT_inspector,FORK_PT_inspector_output)
++def register():
++    if getattr(bpy,'_fork_inspector_registered',False):return
++    for cls in _CLASSES:bpy.utils.register_class(cls)
++    bpy._fork_inspector_registered=True
++
++def unregister():
++    for cls in reversed(_CLASSES):bpy.utils.unregister_class(cls)
++    bpy._fork_inspector_registered=False
++register()

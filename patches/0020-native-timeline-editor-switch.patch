@@ -1,0 +1,65 @@
+diff --git a/scripts/startup/fork_timeline.py b/scripts/startup/fork_timeline.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_timeline.py
+@@ -0,0 +1,60 @@
++"""Native editor switching in the timeline itself, never the main app header."""
++import bpy
++from bpy.types import Operator
++from bpy.props import EnumProperty
++
++class FORK_OT_timeline_editor(Operator):
++    bl_idname='fork.timeline_editor'
++    bl_label='Switch Animation Editor'
++    bl_description='Switch this timeline area; keep the project, frame and selection'
++    editor:EnumProperty(items=[('TIMELINE','Timeline','Playback and frame range'),('DOPESHEET','Dope Sheet','Animation channels and keys'),('GRAPH','Graph','Animation curves'),('NLA','NLA','Native action tracks'),('SEQUENCER','Sequence','Cinematic video and audio tracks')])
++    def execute(self,context):
++        a=context.area
++        if not a or a.type not in {'DOPESHEET_EDITOR','GRAPH_EDITOR','NLA_EDITOR','SEQUENCE_EDITOR'}:
++            self.report({'ERROR'},'Use this switch in an animation timeline')
++            return {'CANCELLED'}
++        source_dopesheet=getattr(a.spaces.active,'dopesheet',None)
++        selected_only=source_dopesheet.show_only_selected if source_dopesheet else None
++        if self.editor in {'TIMELINE','DOPESHEET'}:
++            a.type='DOPESHEET_EDITOR';a.spaces.active.mode='TIMELINE' if self.editor=='TIMELINE' else 'DOPESHEET'
++        elif self.editor=='GRAPH':a.type='GRAPH_EDITOR'
++        elif self.editor=='NLA':a.type='NLA_EDITOR'
++        else:
++            a.type='SEQUENCE_EDITOR';a.spaces.active.view_type='SEQUENCER'
++        target_dopesheet=getattr(a.spaces.active,'dopesheet',None)
++        if target_dopesheet and selected_only is not None:
++            target_dopesheet.show_only_selected=selected_only
++        a.tag_redraw()
++        return {'FINISHED'}
++
++def _header(self,context):
++    if not context.workspace.name.startswith(('Animation','Cinematics')):return
++    row=self.layout.row(align=True)
++    # A dropdown is compact enough for the user's low-resolution laptop.
++    row.operator_menu_enum('fork.timeline_editor','editor',text='Animation Editors',icon='TIME')
++
++header_names=('DOPESHEET_HT_header','GRAPH_HT_header','NLA_HT_header','SEQUENCER_HT_header')
++_installed=False
++def _install_headers():
++    global _installed
++    if _installed:return None
++    if not all(hasattr(bpy.types,n) for n in header_names):return .1
++    for n in header_names:getattr(bpy.types,n).append(_header)
++    _installed=True
++    return None
++
++def register():
++    if getattr(bpy,'_fork_timeline_registered',False):return
++    bpy.utils.register_class(FORK_OT_timeline_editor)
++    bpy.app.timers.register(_install_headers,first_interval=.1)
++    bpy._fork_timeline_registered=True
++
++def unregister():
++    global _installed
++    if bpy.app.timers.is_registered(_install_headers):bpy.app.timers.unregister(_install_headers)
++    if _installed:
++        for n in header_names:getattr(bpy.types,n).remove(_header)
++    _installed=False
++    bpy.utils.unregister_class(FORK_OT_timeline_editor)
++    bpy._fork_timeline_registered=False
++register()

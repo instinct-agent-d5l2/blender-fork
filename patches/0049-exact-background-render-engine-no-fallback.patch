@@ -1,0 +1,24 @@
+--- a/scripts/startup/fork_render_queue.py
++++ b/scripts/startup/fork_render_queue.py
+@@ -42,6 +42,12 @@
+ except (FileNotFoundError,ValueError):pass
+ write(progress)
+ try:
++    # Child preferences may not enable the engine saved in the parent scene.
++    # Never silently render with a fallback engine.
++    if job['engine']=='CYCLES':bpy.ops.preferences.addon_enable(module='cycles')
++    scene.render.engine=job['engine']
++    if scene.render.engine!=job['engine']:raise RuntimeError('Requested render engine is unavailable')
++    progress['engine']=scene.render.engine;write(progress)
+     for frame in job['frames']:
+         while True:
+             control=read('control.json')
+@@ -77,7 +83,7 @@
+     original=bpy.data.filepath
+     bpy.ops.wm.save_as_mainfile(filepath=snap,copy=True,relative_remap=True,check_existing=False)
+     if bpy.data.filepath!=original:raise RuntimeError('Snapshot changed the open project path')
+-    job={'id':ident,'folder':folder,'snapshot':snap,'scene':context.scene.name,'frames':list(range(start,end+1)),'percentage':percentage,'format':fmt,'output':out,'status':'QUEUED','done':[],'total':end-start+1,'error':''}
++    job={'id':ident,'folder':folder,'snapshot':snap,'scene':context.scene.name,'frames':list(range(start,end+1)),'percentage':percentage,'format':fmt,'engine':context.scene.render.engine,'output':out,'status':'QUEUED','done':[],'total':end-start+1,'error':''}
+     _atomic(os.path.join(folder,'job.json'),job)
+     _atomic(os.path.join(folder,'control.json'),{'paused':False,'cancel':False})
+     with open(os.path.join(folder,'worker.py'),'w',encoding='utf8') as f:f.write(WORKER)

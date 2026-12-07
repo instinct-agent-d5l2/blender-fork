@@ -1,0 +1,23 @@
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -58,6 +58,8 @@
+ 
+     def execute(self, context):
+         global _FORK_SAVE_STATE
++        _FORK_SAVE_STATE = 'SAVING'
++        _fork_force_redraw()
+         try:
+             result = bpy.ops.wm.save_mainfile()
+         except Exception as e:
+@@ -115,7 +117,10 @@
+         save_row = layout.row(align=True)
+         save_state = _FORK_SAVE_STATE
+         is_dirty = bpy.data.is_dirty
+-        if save_state == 'FAILED':
++        if save_state == 'SAVING':
++            save_row.alert_blue = True
++            save_row.operator("fork.save_mainfile", text="SAVING", icon='FILE_REFRESH')
++        elif save_state == 'FAILED':
+             save_row.alert = True
+             save_row.operator("fork.save_mainfile", text="SAVE !", icon='ERROR')
+         elif save_state == 'SAVED' and not is_dirty:

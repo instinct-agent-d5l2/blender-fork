@@ -1,0 +1,81 @@
+--- a/scripts/startup/fork_take_compare.py
++++ b/scripts/startup/fork_take_compare.py
+@@ -22,7 +22,7 @@
+     if not names:raise ValueError('Select pose bones or use Object Mode for all bones')
+     frames=list(range(start,end+1,step))
+     if len(frames)*len(names)>50000:raise ValueError('Limit is 50000 bone samples. Select fewer bones or a larger step')
+-    scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe
++    scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe;camera=scene.camera
+     existed=anim is not None
+     if not anim:anim=rig.animation_data_create()
+     original=anim.action;use_nla=anim.use_nla;blend=anim.action_blend_type;influence=anim.action_influence;extrapolation=anim.action_extrapolation;fake={action:action.use_fake_user for action in {a,b,original} if action}
+@@ -43,7 +43,7 @@
+         anim.action=original;anim.use_nla=use_nla;anim.action_blend_type=blend;anim.action_influence=influence;anim.action_extrapolation=extrapolation
+         for action,value in fake.items():action.use_fake_user=value
+         if not existed:rig.animation_data_clear()
+-        scene.frame_set(frame,subframe=sub);context.view_layer.update()
++        scene.frame_set(frame,subframe=sub);context.view_layer.update();scene.camera=camera
+     rows=[]
+     for f in frames:
+         for n in names:
+--- a/scripts/startup/fork_foot_lock.py
++++ b/scripts/startup/fork_foot_lock.py
+@@ -16,7 +16,7 @@
+     transform_path=re.compile(r'^pose\.bones\["(?:[^"\\]|\\.)*"\]\.(location|rotation_euler|rotation_quaternion|rotation_axis_angle|scale)$')
+     if any(not transform_path.fullmatch(f.data_path) for f in anim.action.fcurves):raise ValueError('Source Action includes non-transform channels. Use a pose-transform-only rig copy')
+     if abs(rig.matrix_world.determinant())<1e-8:raise ValueError('Rig transform is singular')
+-    source=anim.action;was_fake=source.use_fake_user;scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe
++    source=anim.action;was_fake=source.use_fake_user;scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe;camera=scene.camera
+     active=rig.data.bones.active;selection={b.name:b.select for b in rig.data.bones};transforms={b.name:(b.rotation_mode,b.matrix_basis.copy()) for b in rig.pose.bones}
+     marker=None;constraint=None;result=None
+     try:
+@@ -43,7 +43,7 @@
+         if constraint:bone.constraints.remove(constraint)
+         if marker:bpy.data.objects.remove(marker,do_unlink=True)
+         for b in rig.data.bones:b.select=selection[b.name]
+-        rig.data.bones.active=active;scene.frame_set(frame,subframe=sub);context.view_layer.update()
++        rig.data.bones.active=active;scene.frame_set(frame,subframe=sub);context.view_layer.update();scene.camera=camera
+ 
+ class FORK_OT_foot_position_lock(Operator):
+     bl_idname='fork.foot_position_lock';bl_label='Bake Chosen Bone Position Lock';bl_options={'REGISTER','UNDO'}
+--- a/scripts/startup/fork_retarget.py
++++ b/scripts/startup/fork_retarget.py
+@@ -34,7 +34,7 @@
+         if a not in source.pose.bones or b not in target.pose.bones:raise ValueError('Mapped bone no longer exists')
+     roots=[(a,b) for a,b in pairs if target.data.bones[b].parent is None]
+     if root_location and len(roots)!=1:raise ValueError('Root location needs exactly one mapped target root')
+-    scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe;constraints=[]
++    scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe;camera=scene.camera;constraints=[]
+     selected=list(context.selected_objects);bone_selection={b.name:b.select for b in target.data.bones};active=target.data.bones.active
+     transforms={b.name:(b.rotation_mode,b.matrix_basis.copy()) for b in target.pose.bones};action=None
+     try:
+@@ -67,7 +67,7 @@
+         target.data.bones.active=active
+         for ob in context.selected_objects:ob.select_set(False)
+         for ob in selected:ob.select_set(True)
+-        scene.frame_set(frame,subframe=sub);context.view_layer.update()
++        scene.frame_set(frame,subframe=sub);context.view_layer.update();scene.camera=camera
+ 
+ class FORK_OT_retarget_csv(Operator,ImportHelper):
+     bl_idname='fork.retarget_csv';bl_label='Bake Explicit Bone-Map Retarget';bl_options={'REGISTER','UNDO'}
+--- a/scripts/startup/fork_onion_skin.py
++++ b/scripts/startup/fork_onion_skin.py
+@@ -15,7 +15,7 @@
+ 
+ def _capture(context,before,after,step):
+     if before<0 or after<0 or before+after<1 or before+after>12 or step<1:raise ValueError('Choose 1-12 snapshots and a positive frame step')
+-    sc=context.scene;original=sc.frame_current;sub=sc.frame_subframe
++    sc=context.scene;original=sc.frame_current;sub=sc.frame_subframe;camera=sc.camera
+     sources=[o for o in context.selected_objects if o.type=='MESH' and not o.get('fork_onion_snapshot')]
+     if not sources:raise ValueError('Select mesh objects. Rig deformation is evaluated through their mesh modifiers')
+     if len(sources)*(before+after)>60:raise ValueError('Limit is 60 mesh snapshots. Select fewer objects or frames')
+@@ -41,7 +41,8 @@
+             if mesh and mesh.users==0:bpy.data.meshes.remove(mesh)
+         if col and len(col.objects)==0:bpy.data.collections.remove(col)
+         raise
+-    finally:sc.frame_set(original,subframe=sub)
++    finally:
++        sc.frame_set(original,subframe=sub);sc.camera=camera
+     return made
+ 
+ class FORK_OT_onion_capture(Operator):

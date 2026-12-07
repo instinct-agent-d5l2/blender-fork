@@ -1,0 +1,154 @@
+diff --git a/scripts/startup/fork_layouts.py b/scripts/startup/fork_layouts.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_layouts.py
+@@ -0,0 +1,149 @@
++# Native workspace backup/append tools. No project replacement or scene copies.
++import bpy, os
++from bpy.types import Operator, Menu
++from bpy.props import StringProperty, EnumProperty
++from bpy_extras.io_utils import ExportHelper, ImportHelper
++from bpy.app.handlers import persistent
++
++
++def _backup_workspace(workspace, path):
++    bpy.data.libraries.write(path, {workspace}, fake_user=True, compress=True)
++
++
++def _append_layout(path, name):
++    before_objects = {o.as_pointer() for o in bpy.data.objects}
++    before_scenes = {s.as_pointer() for s in bpy.data.scenes}
++    with bpy.data.libraries.load(path, link=False) as (source, dest):
++        if name not in source.workspaces:
++            raise ValueError('Workspace not found in this layout file: ' + name)
++        dest.workspaces = [name]
++    result = dest.workspaces[0]
++    # Only workspace/screen data is requested; never invoke open_mainfile.
++    if before_objects != {o.as_pointer() for o in bpy.data.objects} or before_scenes != {s.as_pointer() for s in bpy.data.scenes}:
++        added = [o for o in bpy.data.objects if o.as_pointer() not in before_objects]
++        added += [s for s in bpy.data.scenes if s.as_pointer() not in before_scenes]
++        bpy.data.batch_remove([result] + added)
++        raise RuntimeError('Layout contained scene data; rejected without replacing the project')
++    return result
++
++
++class FORK_OT_layout_backup(Operator, ExportHelper):
++    bl_idname = 'fork.layout_backup'
++    bl_label = 'Back Up Current Workspace Layout'
++    bl_description = 'Save only the current workspace layout in a .blend library; keep the project open'
++    filename_ext = '.blend'
++    filter_glob: StringProperty(default='*.blend', options={'HIDDEN'})
++
++    def execute(self, context):
++        path = bpy.path.abspath(self.filepath)
++        if bpy.data.filepath and os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(bpy.data.filepath)):
++            self.report({'ERROR'}, 'Choose a separate layout file, not the current project')
++            return {'CANCELLED'}
++        try:
++            _backup_workspace(context.workspace, path)
++        except Exception as e:
++            self.report({'ERROR'}, 'Layout backup failed: ' + str(e))
++            return {'CANCELLED'}
++        self.report({'INFO'}, 'Workspace layout backed up; project kept open')
++        return {'FINISHED'}
++
++
++class FORK_OT_layout_restore(Operator, ImportHelper):
++    bl_idname = 'fork.layout_restore'
++    bl_label = 'Restore Workspace Layout from File'
++    bl_options = {'REGISTER', 'UNDO'}
++    bl_description = 'Append layouts without replacing this project or deleting existing workspaces'
++    filename_ext = '.blend'
++    filter_glob: StringProperty(default='*.blend', options={'HIDDEN'})
++
++    def execute(self, context):
++        try:
++            with bpy.data.libraries.load(self.filepath, link=False) as (source, unused):
++                names = list(source.workspaces)
++            if not names:
++                raise ValueError('This file contains no workspace layouts')
++            restored = [_append_layout(self.filepath, name) for name in names]
++            context.window.workspace = restored[0]
++        except Exception as e:
++            self.report({'ERROR'}, 'Layout restore failed: ' + str(e))
++            return {'CANCELLED'}
++        self.report({'INFO'}, 'Restored layout copy; original workspaces and scene kept')
++        return {'FINISHED'}
++
++
++class FORK_OT_layout_clean_copy(Operator):
++    bl_idname = 'fork.layout_clean_copy'
++    bl_label = 'Restore Clean Layout Copy'
++    bl_options = {'REGISTER', 'UNDO'}
++    bl_description = 'Append a clean layout, retaining the existing workspace and all scene data'
++    kind: EnumProperty(items=(('Animation','Animation','Clean Animation layout'),
++                              ('Cinematics','Cinematics','Clean Cinematics layout'),
++                              ('Layout','Original Blender Layout','Stock Blender fallback')))
++
++    def execute(self, context):
++        filename = 'stock-workspaces.blend' if self.kind == 'Layout' else 'fork-workspaces.blend'
++        path = os.path.join(os.path.dirname(__file__), 'fork_layout_templates', filename)
++        try:
++            restored = _append_layout(path, self.kind)
++            context.window.workspace = restored
++        except Exception as e:
++            self.report({'ERROR'}, 'Clean layout restore failed: ' + str(e))
++            return {'CANCELLED'}
++        self.report({'INFO'}, 'Clean layout opened; previous layout and project kept')
++        return {'FINISHED'}
++
++
++class FORK_MT_layouts(Menu):
++    bl_label = 'Workspace Layouts'
++    def draw(self, context):
++        col = self.layout
++        col.operator('fork.layout_backup', icon='EXPORT')
++        col.operator('fork.layout_restore', icon='IMPORT')
++        col.separator()
++        for name in ('Animation','Cinematics','Layout'):
++            op = col.operator('fork.layout_clean_copy',text='Clean ' + ('Original Blender Layout' if name=='Layout' else name))
++            op.kind = name
++        col.label(text='Clean copies keep existing workspaces and scene data')
++
++
++def _draw_layout_menu(self, context):
++    self.layout.menu('FORK_MT_layouts')
++
++
++def _attach():
++    if not hasattr(bpy.types, 'TOPBAR_MT_file'):
++        return .5
++    try:
++        bpy.types.TOPBAR_MT_file.remove(_draw_layout_menu)
++    except (ValueError, AttributeError):
++        pass
++    bpy.types.TOPBAR_MT_file.append(_draw_layout_menu)
++
++
++@persistent
++def _loaded(_):
++    if not bpy.app.timers.is_registered(_attach):
++        bpy.app.timers.register(_attach, first_interval=.1)
++
++
++_CLASSES=(FORK_OT_layout_backup,FORK_OT_layout_restore,FORK_OT_layout_clean_copy,FORK_MT_layouts)
++
++def register():
++    if getattr(bpy, '_fork_layouts_registered', False):
++        return
++    for cls in _CLASSES:
++        bpy.utils.register_class(cls)
++    bpy.app.handlers.load_post.append(_loaded)
++    bpy.app.timers.register(_attach,first_interval=.5)
++    bpy._fork_layouts_registered=True
++
++
++def unregister():
++    if _loaded in bpy.app.handlers.load_post:bpy.app.handlers.load_post.remove(_loaded)
++    if bpy.app.timers.is_registered(_attach):bpy.app.timers.unregister(_attach)
++    try:bpy.types.TOPBAR_MT_file.remove(_draw_layout_menu)
++    except (ValueError,AttributeError):pass
++    for cls in reversed(_CLASSES):bpy.utils.unregister_class(cls)
++    bpy._fork_layouts_registered=False
++
++register()

@@ -1,0 +1,86 @@
+--- a/scripts/startup/fork_retarget.py
++++ b/scripts/startup/fork_retarget.py
+@@ -90,6 +90,68 @@
+         self.report({'INFO'},'Created '+action.name+'. Review contacts and proportions')
+         return {'FINISHED'}
+ 
++def _save_preset(scene,name,pairs,replace=False):
++    name=name.strip()
++    if not name:raise ValueError('Enter a preset name')
++    if scene.library or scene.override_library:raise ValueError('Use a local editable scene')
++    pairs=list(pairs)
++    if not 1<=len(pairs)<=200 or any(len(row)!=2 or not all(isinstance(n,str) and n for n in row) for row in pairs):raise ValueError('Use 1-200 explicit source/target bone pairs')
++    if len({row[1] for row in pairs})!=len(pairs):raise ValueError('Target bone mapped more than once')
++    bank=dict(scene.get('fork_retarget_presets',{}))
++    if name in bank and not replace:raise ValueError('Preset exists. Enable Replace to overwrite it')
++    bank[name]={'source':[row[0] for row in pairs],'target':[row[1] for row in pairs]}
++    scene['fork_retarget_presets']=bank
++    return len(pairs)
++
++def _preset_pairs(scene,name,source,target):
++    if not source or not target or source==target or source.type!='ARMATURE' or target.type!='ARMATURE':raise ValueError('Choose two distinct armatures')
++    data=scene.get('fork_retarget_presets',{}).get(name)
++    if data is None:raise ValueError('Preset not found')
++    aa,bb=list(data.get('source',[])),list(data.get('target',[]))
++    if not 1<=len(aa)<=200 or len(aa)!=len(bb) or len(set(bb))!=len(bb):raise ValueError('Preset mapping is invalid')
++    pairs=list(zip(aa,bb))
++    for a,b in pairs:
++        if a not in source.pose.bones or b not in target.pose.bones:raise ValueError('Preset bone not found: '+a+' -> '+b)
++    return pairs
++
++class FORK_OT_retarget_preset_save(Operator,ImportHelper):
++    bl_idname='fork.retarget_preset_save';bl_label='Save Bone-Map CSV as Preset';bl_options={'REGISTER','UNDO'}
++    filename_ext='.csv';filter_glob:StringProperty(default='*.csv',options={'HIDDEN'})
++    name:StringProperty(name='Preset name');source_name:StringProperty(name='Source armature')
++    replace:BoolProperty(name='Replace existing preset',default=False)
++    def draw(self,context):
++        self.layout.prop(self,'name');self.layout.prop_search(self,'source_name',bpy.data,'objects');self.layout.prop(self,'replace')
++        self.layout.label(text='Validate CSV against chosen source and active target.')
++        self.layout.label(text='Store exact bone names in this project. No bake.')
++    def execute(self,context):
++        try:
++            source=bpy.data.objects.get(self.source_name);target=context.object
++            if not source or not target or source==target or source.type!='ARMATURE' or target.type!='ARMATURE':raise ValueError('Choose distinct source and active target armatures')
++            n=_save_preset(context.scene,self.name,_map(self.filepath,source,target),self.replace)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},str(n)+' explicit bone pairs saved. Save project to keep preset')
++        return {'FINISHED'}
++
++class FORK_OT_retarget_preset_bake(Operator):
++    bl_idname='fork.retarget_preset_bake';bl_label='Bake Named Retarget Preset';bl_options={'REGISTER','UNDO'}
++    name:StringProperty(name='Preset name');source_name:StringProperty(name='Source armature')
++    start:IntProperty(name='Start',default=1);end:IntProperty(name='End',default=48)
++    root_location:BoolProperty(name='Copy mapped root world location',default=False)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=480)
++    def draw(self,context):
++        self.layout.prop(self,'name');self.layout.prop_search(self,'source_name',bpy.data,'objects')
++        for n in ('start','end','root_location'):self.layout.prop(self,n)
++        self.layout.label(text='Active object is target. Exact matching bone names.')
++        self.layout.label(text='Clean target, separate Action. No IK/scale solving.')
++    def execute(self,context):
++        try:
++            source=bpy.data.objects.get(self.source_name);target=context.object
++            pairs=_preset_pairs(context.scene,self.name,source,target)
++            action=_bake(context,source,target,pairs,self.start,self.end,self.root_location)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Created '+action.name+'. Review contacts and proportions')
++        return {'FINISHED'}
++
+ class FORK_PT_retarget(Panel):
+     bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Explicit Retarget Bake'
+     @classmethod
+@@ -98,9 +160,13 @@
+         self.layout.operator('fork.retarget_csv',icon='ARMATURE_DATA')
+         self.layout.label(text='Clean target, explicit bone-map CSV.')
+         self.layout.label(text='World rotation bake, no foot solving.')
++        self.layout.operator('fork.retarget_preset_save',icon='ADD')
++        for name in sorted(context.scene.get('fork_retarget_presets',{}))[:30]:
++            op=self.layout.operator('fork.retarget_preset_bake',text=name,icon='PRESET');op.name=name
++        self.layout.label(text='Project-local presets. No inferred bone mapping.')
+ 
+ def register():
+     if getattr(bpy,'_fork_retarget_registered',False):return
+-    for c in (FORK_OT_retarget_csv,FORK_PT_retarget):bpy.utils.register_class(c)
++    for c in (FORK_OT_retarget_csv,FORK_OT_retarget_preset_save,FORK_OT_retarget_preset_bake,FORK_PT_retarget):bpy.utils.register_class(c)
+     bpy._fork_retarget_registered=True
+ register()

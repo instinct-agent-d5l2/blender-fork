@@ -1,0 +1,111 @@
+diff --git a/scripts/startup/fork_retarget.py b/scripts/startup/fork_retarget.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_retarget.py
+@@ -0,0 +1,106 @@
++"""Explicit bone-map world-rotation retarget bake. No inferred mappings or contact solving."""
++import bpy,csv
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,IntProperty,BoolProperty
++from bpy_extras.io_utils import ImportHelper
++
++def _map(path,source,target):
++    pairs=[]
++    with open(path,encoding='utf-8-sig',newline='') as f:
++        reader=csv.DictReader(f)
++        if reader.fieldnames!=['source','target']:raise ValueError('CSV header must be source,target')
++        for row in reader:
++            if len(pairs)>=200:raise ValueError('Maximum 200 mapped bones')
++            if None in row or not row.get('source') or not row.get('target'):raise ValueError('Invalid bone mapping row')
++            a,b=row['source'],row['target']
++            if a not in source.pose.bones or b not in target.pose.bones:raise ValueError('Missing mapped bone: '+a+' -> '+b)
++            if any(y==b for x,y in pairs):raise ValueError('Target bone mapped more than once: '+b)
++            pairs.append((a,b))
++    if not pairs:raise ValueError('No mapped bones')
++    return pairs
++
++def _bake(context,source,target,pairs,start,end,root_location=False):
++    if not source or not target or source==target or source.type!='ARMATURE' or target.type!='ARMATURE':raise ValueError('Choose two distinct armatures')
++    if target.library or target.override_library or target.data.library or target.data.users>1:raise ValueError('Target must have local single-user armature data')
++    if context.object!=target or target.mode!='OBJECT':raise ValueError('Select target rig in Object Mode')
++    if start>end or end-start>2000:raise ValueError('Use a range of 1-2001 frames')
++    if target.animation_data and (target.animation_data.action or target.animation_data.nla_tracks or target.animation_data.drivers):raise ValueError('Target already has animation. Use a separate target rig copy')
++    if target.constraints or any(b.constraints for b in target.pose.bones):raise ValueError('Target has constraints. Use a clean target rig copy')
++    if target.hide_select or target.hide_get() or target.hide_viewport:raise ValueError('Unhide and unlock the target first')
++    for owner in [source]+list(source.pose.bones):
++        if any(getattr(c,'target',None)==target for c in owner.constraints):raise ValueError('Source depends on target constraints; resolve this dependency first')
++    if not pairs or len({b for a,b in pairs})!=len(pairs):raise ValueError('Use unique explicit target mappings')
++    for a,b in pairs:
++        if a not in source.pose.bones or b not in target.pose.bones:raise ValueError('Mapped bone no longer exists')
++    roots=[(a,b) for a,b in pairs if target.data.bones[b].parent is None]
++    if root_location and len(roots)!=1:raise ValueError('Root location needs exactly one mapped target root')
++    scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe;constraints=[]
++    selected=list(context.selected_objects);bone_selection={b.name:b.select for b in target.data.bones};active=target.data.bones.active
++    transforms={b.name:(b.rotation_mode,b.matrix_basis.copy()) for b in target.pose.bones};action=None
++    try:
++        for a,b in pairs:
++            bone=target.pose.bones[b];constraint=bone.constraints.new('COPY_ROTATION');constraints.append((bone,constraint))
++            constraint.target=source;constraint.subtarget=a;constraint.target_space='WORLD';constraint.owner_space='WORLD';constraint.mix_mode='REPLACE'
++        if root_location:
++            a,b=roots[0];bone=target.pose.bones[b];constraint=bone.constraints.new('COPY_LOCATION');constraints.append((bone,constraint))
++            constraint.target=source;constraint.subtarget=a;constraint.target_space='WORLD';constraint.owner_space='WORLD'
++        for ob in context.selected_objects:ob.select_set(False)
++        target.select_set(True);context.view_layer.objects.active=target
++        bpy.ops.object.mode_set(mode='POSE')
++        for bone in target.data.bones:bone.select=any(bone.name==b for a,b in pairs)
++        result=bpy.ops.nla.bake(frame_start=start,frame_end=end,step=1,only_selected=True,visual_keying=True,clear_constraints=False,clear_parents=False,use_current_action=False,clean_curves=False,bake_types={'POSE'})
++        if result!={'FINISHED'}:raise RuntimeError('Native retarget bake failed')
++        action=target.animation_data.action
++        if not action:raise RuntimeError('Bake produced no Action')
++        action.name='Retarget '+source.name+' to '+target.name
++        return action
++    except Exception:
++        if target.animation_data and target.animation_data.action:
++            failed=target.animation_data.action;target.animation_data.action=None
++            if failed.users==0:bpy.data.actions.remove(failed)
++        for name,(mode,matrix) in transforms.items():target.pose.bones[name].rotation_mode=mode;target.pose.bones[name].matrix_basis=matrix
++        raise
++    finally:
++        for bone,constraint in constraints:bone.constraints.remove(constraint)
++        if target.mode!='OBJECT':bpy.ops.object.mode_set(mode='OBJECT')
++        for bone in target.data.bones:bone.select=bone_selection[bone.name]
++        target.data.bones.active=active
++        for ob in context.selected_objects:ob.select_set(False)
++        for ob in selected:ob.select_set(True)
++        scene.frame_set(frame,subframe=sub);context.view_layer.update()
++
++class FORK_OT_retarget_csv(Operator,ImportHelper):
++    bl_idname='fork.retarget_csv';bl_label='Bake Explicit Bone-Map Retarget';bl_options={'REGISTER','UNDO'}
++    filename_ext='.csv';filter_glob:StringProperty(default='*.csv',options={'HIDDEN'})
++    source_name:StringProperty(name='Source armature')
++    start:IntProperty(name='Start',default=1);end:IntProperty(name='End',default=48)
++    root_location:BoolProperty(name='Copy mapped root world location',default=False)
++    def draw(self,context):
++        self.layout.prop_search(self,'source_name',bpy.data,'objects')
++        for n in ('start','end','root_location'):self.layout.prop(self,n)
++        self.layout.label(text='Active target: clean rig in Object Mode.')
++        self.layout.label(text='CSV source,target maps exact bone names.')
++        self.layout.label(text='World rotations; no contact or scale solving.')
++    def execute(self,context):
++        try:
++            source=bpy.data.objects.get(self.source_name);target=context.object
++            if not source or not target or source.type!='ARMATURE' or target.type!='ARMATURE':raise ValueError('Choose source and active target armatures')
++            pairs=_map(self.filepath,source,target);action=_bake(context,source,target,pairs,self.start,self.end,self.root_location)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Created '+action.name+'. Review contacts and proportions')
++        return {'FINISHED'}
++
++class FORK_PT_retarget(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Explicit Retarget Bake'
++    @classmethod
++    def poll(cls,context):return context.object and context.object.type=='ARMATURE'
++    def draw(self,context):
++        self.layout.operator('fork.retarget_csv',icon='ARMATURE_DATA')
++        self.layout.label(text='Clean target, explicit bone-map CSV.')
++        self.layout.label(text='World rotation bake, no foot solving.')
++
++def register():
++    if getattr(bpy,'_fork_retarget_registered',False):return
++    for c in (FORK_OT_retarget_csv,FORK_PT_retarget):bpy.utils.register_class(c)
++    bpy._fork_retarget_registered=True
++register()

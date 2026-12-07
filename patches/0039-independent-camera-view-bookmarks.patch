@@ -1,0 +1,97 @@
+diff --git a/scripts/startup/fork_camera_bookmarks.py b/scripts/startup/fork_camera_bookmarks.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_camera_bookmarks.py
+@@ -0,0 +1,92 @@
++"""Camera bookmarks create independent cameras, never overwrite camera animation."""
++import bpy
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,BoolProperty
++from mathutils import Matrix
++
++PROPS=('type','lens','ortho_scale','sensor_width','sensor_height','sensor_fit','shift_x','shift_y','clip_start','clip_end')
++DOF=('use_dof','focus_distance','aperture_fstop','aperture_blades','aperture_rotation','aperture_ratio')
++
++def _save(context,name,replace=False):
++    name=name.strip();scene=context.scene
++    if not name:raise ValueError('Enter a camera bookmark name')
++    if scene.library or scene.override_library:raise ValueError('Scene is not locally editable')
++    ob=context.object if context.object and context.object.type=='CAMERA' else scene.camera
++    if not ob or ob.type!='CAMERA':raise ValueError('Select a camera or set an active scene camera')
++    bank=dict(scene.get('fork_camera_bookmarks',{}))
++    if name in bank and not replace:raise ValueError('Camera bookmark exists. Enable Replace to overwrite')
++    evaluated=ob.evaluated_get(context.evaluated_depsgraph_get());data=evaluated.data
++    focus=data.dof.focus_distance
++    if data.dof.focus_object:
++        target=data.dof.focus_object.evaluated_get(context.evaluated_depsgraph_get())
++        focus=abs((evaluated.matrix_world.inverted_safe()@target.matrix_world.translation).z)
++    dof={p:getattr(data.dof,p) for p in DOF};dof['focus_distance']=max(focus,.0001)
++    bank[name]={'matrix':[list(row) for row in evaluated.matrix_world],'camera':{p:getattr(data,p) for p in PROPS},'dof':dof}
++    scene['fork_camera_bookmarks']=bank
++    return bank[name]
++
++def _create(context,name):
++    scene=context.scene
++    if scene.library or scene.override_library:raise ValueError('Scene is not locally editable')
++    value=scene.get('fork_camera_bookmarks',{}).get(name)
++    if value is None:raise ValueError('Camera bookmark not found')
++    # Validate schema before creating any datablock.
++    matrix=Matrix(value['matrix']);camera=dict(value['camera']);dof=dict(value['dof'])
++    if len(matrix)!=4 or set(camera)!=set(PROPS) or set(dof)!=set(DOF):raise ValueError('Invalid camera bookmark data')
++    data=bpy.data.cameras.new(name+' bookmark');ob=None
++    try:
++        for p,v in camera.items():setattr(data,p,v)
++        for p,v in dof.items():setattr(data.dof,p,v)
++        ob=bpy.data.objects.new(name+' bookmark',data);ob.matrix_world=matrix;scene.collection.objects.link(ob)
++        # Activation does not move the frame or change shot-camera marker assignments.
++        scene.camera=ob
++        return ob
++    except Exception:
++        if ob:bpy.data.objects.remove(ob,do_unlink=True)
++        if data.users==0:bpy.data.cameras.remove(data)
++        raise
++
++class FORK_OT_camera_bookmark_save(Operator):
++    bl_idname='fork.camera_bookmark_save';bl_label='Save Camera Bookmark';bl_options={'REGISTER','UNDO'}
++    name:StringProperty(name='Name');replace:BoolProperty(name='Replace existing bookmark',default=False)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=420)
++    def draw(self,context):
++        self.layout.prop(self,'name');self.layout.prop(self,'replace')
++        self.layout.label(text='Evaluated view/lens/focus at this frame.')
++    def execute(self,context):
++        try:_save(context,self.name,self.replace)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_camera_bookmark_create(Operator):
++    bl_idname='fork.camera_bookmark_create';bl_label='Create Camera from Bookmark';bl_options={'REGISTER','UNDO'}
++    name:StringProperty()
++    def invoke(self,context,event):return context.window_manager.invoke_confirm(self,event)
++    def draw(self,context):
++        self.layout.label(text='Create an independent active scene camera.')
++        self.layout.label(text='Existing cameras and shot markers stay unchanged.')
++    def execute(self,context):
++        try:_create(context,self.name)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'New camera active. Shot markers may switch it during playback')
++        return {'FINISHED'}
++
++class FORK_PT_camera_bookmarks(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Scene';bl_label='Camera Bookmarks'
++    def draw(self,context):
++        layout=self.layout;layout.operator('fork.camera_bookmark_save',icon='CAMERA_DATA')
++        layout.prop(context.scene,'fork_camera_bookmark_search',text='',icon='VIEWZOOM')
++        names=sorted(n for n in context.scene.get('fork_camera_bookmarks',{}) if context.scene.fork_camera_bookmark_search.casefold() in n.casefold())
++        for name in names[:30]:
++            op=layout.operator('fork.camera_bookmark_create',text=name);op.name=name
++        if not names:layout.label(text='No matching camera bookmarks')
++        if len(names)>30:layout.label(text='First 30. Narrow search.')
++        layout.label(text='Create new camera, never overwrite.')
++        layout.label(text='Source animation/markers kept.')
++
++def register():
++    if getattr(bpy,'_fork_camera_bookmarks_registered',False):return
++    bpy.types.Scene.fork_camera_bookmark_search=StringProperty(name='Find camera bookmarks',options={'TEXTEDIT_UPDATE'})
++    for c in (FORK_OT_camera_bookmark_save,FORK_OT_camera_bookmark_create,FORK_PT_camera_bookmarks):bpy.utils.register_class(c)
++    bpy._fork_camera_bookmarks_registered=True
++register()

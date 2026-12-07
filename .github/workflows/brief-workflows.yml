@@ -1,0 +1,242 @@
+name: Brief workflow acceptance probes
+'on':
+  workflow_dispatch:
+    inputs:
+      artifact_run_id:
+        description: Successful build-fork workflow run ID for this exact commit
+        required: true
+        type: string
+      rain_fixture_url:
+        description: Optional direct URL to Rain v3.2 .blend; leave blank to mark the eight external-fixture tests NOT RUN
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: read
+  actions: read
+jobs:
+  workflows:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require a successful full build for this exact commit
+        uses: actions/github-script@v7
+        env:
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
+        with:
+          script: |
+            const id = Number(process.env.ARTIFACT_RUN_ID || '');
+            if (!Number.isSafeInteger(id) || id <= 0) throw new Error('artifact_run_id must be a positive run ID');
+            const r = await github.rest.actions.getWorkflowRun({owner: context.repo.owner, repo: context.repo.repo, run_id: id});
+            core.info(`Build run ${id}: ${r.data.path} ${r.data.status}/${r.data.conclusion} ${r.data.head_sha}`);
+            if (!r.data.path.includes('build-fork.yml')) throw new Error('Artifact run is not build-fork.yml');
+            if (r.data.conclusion !== 'success') throw new Error('Build run has not concluded successfully');
+            if (r.data.head_sha !== context.sha) throw new Error('Build artifact commit does not match this acceptance workflow commit');
+      - uses: actions/download-artifact@v4
+        with:
+          name: blender-fork-windows-portable
+          run-id: ${{ inputs.artifact_run_id }}
+          path: download
+          github-token: ${{ github.token }}
+      - name: Extract and identify exact full-chain runtime
+        shell: pwsh
+        run: |
+          Expand-Archive -Path "download/blender-fork-windows-portable.zip" -DestinationPath "acceptance runtime" -Force
+          if (!(Test-Path "acceptance runtime/blender.exe")) { throw "Expected blender.exe missing from full-chain artifact" }
+          $version = & "./acceptance runtime/blender.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "Artifact Blender version check failed" }
+          $version | Set-Content acceptance-logs-version.txt
+          Get-FileHash "acceptance runtime/blender.exe" -Algorithm SHA256 | Format-List | Out-File blender-exe.sha256.txt
+      - name: Verify all acceptance scripts are classified and run background suite
+        shell: pwsh
+        env:
+          RAIN_FIXTURE_URL: ${{ inputs.rain_fixture_url }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $blender = (Resolve-Path "acceptance runtime/blender.exe").Path
+          New-Item -ItemType Directory -Force "acceptance-logs" | Out-Null
+          $backgroundTests = @(
+            'verify_action_batch.py',
+            'verify_action_library.py',
+            'verify_animation_editing.py',
+            'verify_animation_tracks.py',
+            'verify_asset_replace.py',
+            'verify_asset_tags.py',
+            'verify_assets.py',
+            'verify_av_timing.py',
+            'verify_bake_retention.py',
+            'verify_bookmarks.py',
+            'verify_camera_bookmarks.py',
+            'verify_camera_controls.py',
+            'verify_camera_transition.py',
+            'verify_cinematic_diagnostics.py',
+            'verify_clipboard.py',
+            'verify_dependencies.py',
+            'verify_dof_render.py',
+            'verify_face_poses.py',
+            'verify_foot_lock.py',
+            'verify_hierarchy.py',
+            'verify_inspector.py',
+            'verify_layouts.py',
+            'verify_mocap.py',
+            'verify_motion_tools.py',
+            'verify_onion_skin.py',
+            'verify_onion_wire_colors.py',
+            'verify_phoneme_keys.py',
+            'verify_pose_library.py',
+            'verify_project_package.py',
+            'verify_projects.py',
+            'verify_redo_keymap.py',
+            'verify_render_queue.py',
+            'verify_retarget.py',
+            'verify_retarget_presets.py',
+            'verify_runtime.py',
+            'verify_sample_state.py',
+            'verify_sampler_camera_state.py',
+            'verify_save_state.py',
+            'verify_sequence_editing.py',
+            'verify_sequence_hierarchy_shots.py',
+            'verify_shot_manager_scope.py',
+            'verify_shot_range_consistency.py',
+            'verify_shots.py',
+            'verify_take_compare.py',
+            'verify_thumbnails.py',
+            'verify_timeline.py',
+            'verify_timeline_inspector.py',
+            'verify_track_copy.py',
+            'verify_track_editing.py',
+            'verify_udim_dependencies.py',
+            'verify_unified_hierarchy.py',
+            'verify_video.py',
+            'verify_workflows.py'
+          )
+          $interactiveLinuxTests = @(
+            'verify_first_save_ui_linux.py',
+            'verify_playback_ui_linux.py',
+            'verify_save_lifecycle_ui_linux.py',
+            'verify_save_ui_linux.py'
+          )
+          $externalFixtureTests = @(
+            'verify_real_rain_bake.py',
+            'verify_real_rain_library.py',
+            'verify_real_rain_onion.py',
+            'verify_real_rain_package.py',
+            'verify_real_rain_pose.py',
+            'verify_real_rain_queue.py',
+            'verify_real_rain_retarget.py',
+            'verify_real_rain_tracks.py'
+          )
+          $actual = @(Get-ChildItem tools/verify_*.py | ForEach-Object { $_.Name } | Sort-Object)
+          $classified = @(($backgroundTests + $interactiveLinuxTests + $externalFixtureTests) | Sort-Object)
+          $unclassified = @(Compare-Object $actual $classified | Where-Object { $_.SideIndicator -eq '<=' } | ForEach-Object { $_.InputObject })
+          $unknown = @(Compare-Object $actual $classified | Where-Object { $_.SideIndicator -eq '=>' } | ForEach-Object { $_.InputObject })
+          if ($unclassified.Count -or $unknown.Count) { throw "Acceptance inventory mismatch. Unclassified: $($unclassified -join ', '); stale: $($unknown -join ', ')" }
+          $failed = @()
+          foreach ($script in @(
+            'verify_action_batch.py',
+            'verify_action_library.py',
+            'verify_animation_editing.py',
+            'verify_animation_tracks.py',
+            'verify_asset_replace.py',
+            'verify_asset_tags.py',
+            'verify_assets.py',
+            'verify_av_timing.py',
+            'verify_bake_retention.py',
+            'verify_bookmarks.py',
+            'verify_camera_bookmarks.py',
+            'verify_camera_controls.py',
+            'verify_camera_transition.py',
+            'verify_cinematic_diagnostics.py',
+            'verify_clipboard.py',
+            'verify_dependencies.py',
+            'verify_dof_render.py',
+            'verify_face_poses.py',
+            'verify_foot_lock.py',
+            'verify_hierarchy.py',
+            'verify_inspector.py',
+            'verify_layouts.py',
+            'verify_mocap.py',
+            'verify_motion_tools.py',
+            'verify_onion_skin.py',
+            'verify_onion_wire_colors.py',
+            'verify_phoneme_keys.py',
+            'verify_pose_library.py',
+            'verify_project_package.py',
+            'verify_projects.py',
+            'verify_redo_keymap.py',
+            'verify_render_queue.py',
+            'verify_retarget.py',
+            'verify_retarget_presets.py',
+            'verify_runtime.py',
+            'verify_sample_state.py',
+            'verify_save_state.py',
+            'verify_sequence_editing.py',
+            'verify_sequence_hierarchy_shots.py',
+            'verify_shot_manager_scope.py',
+            'verify_shot_range_consistency.py',
+            'verify_shots.py',
+            'verify_take_compare.py',
+            'verify_thumbnails.py',
+            'verify_timeline.py',
+            'verify_timeline_inspector.py',
+            'verify_track_copy.py',
+            'verify_track_editing.py',
+            'verify_udim_dependencies.py',
+            'verify_unified_hierarchy.py',
+            'verify_video.py',
+            'verify_workflows.py'
+          )) {
+            $log = "acceptance-logs/background-$script.log"
+            Write-Host "RUN $script"
+            & $blender -b --factory-startup --python-exit-code 1 --python "tools/$script" *> $log
+            $code = $LASTEXITCODE
+            if ($code -eq 0) { Write-Host "RESULT script=$script passes=1 fails=0" }
+            else { Write-Host "RESULT script=$script passes=0 fails=1 exit=$code"; Add-Content acceptance-logs/failed.txt $script; $failed += $script }
+          }
+          # The sampler-state wrapper must be run once per target module.
+          foreach ($module in @('fork_take_compare','fork_foot_lock','fork_retarget','fork_onion_skin')) {
+            $script = 'verify_sampler_camera_state.py'
+            $log = "acceptance-logs/sampler-$module.log"
+            & $blender -b --factory-startup --python-exit-code 1 --python "tools/$script" -- $module *> $log
+            $code = $LASTEXITCODE
+            if ($code -eq 0) { Write-Host "RESULT script=$script module=$module passes=1 fails=0" }
+            else { Write-Host "RESULT script=$script module=$module passes=0 fails=1 exit=$code"; $failed += "$script ($module)" }
+          }
+          # GUI-only Linux probes are explicitly accounted for, not silently treated as passes.
+          foreach ($script in $interactiveLinuxTests) { Write-Host "NOT RUN (Linux GUI/manual): $script"; Add-Content acceptance-logs/not-run.txt "Linux GUI/manual: $script" }
+          $rainUrl = $env:RAIN_FIXTURE_URL
+          if (![string]::IsNullOrWhiteSpace($rainUrl)) {
+            $rainPath = Join-Path $env:RUNNER_TEMP 'Rain-v3.blend'
+            Invoke-WebRequest -Uri $rainUrl -OutFile $rainPath
+            $bytes = [System.IO.File]::ReadAllBytes($rainPath)
+            if ($bytes.Length -lt 12 -or [System.Text.Encoding]::ASCII.GetString($bytes,0,7) -ne 'BLENDER') { throw 'rain_fixture_url did not return a Blender .blend file' }
+            $env:FORK_RAIN_EVIDENCE = Join-Path $env:GITHUB_WORKSPACE 'rain-evidence'
+            $env:FORK_RAIN_PACKED_DESTINATION = Join-Path $env:GITHUB_WORKSPACE 'rain-packed-project.blend'
+            New-Item -ItemType Directory -Force $env:FORK_RAIN_EVIDENCE | Out-Null
+            foreach ($script in $externalFixtureTests) {
+              $log = "acceptance-logs/rain-$script.log"
+              & $blender -b --factory-startup --disable-autoexec $rainPath --python-exit-code 1 --python "tools/$script" *> $log
+              $code = $LASTEXITCODE
+              if ($code -eq 0) { Write-Host "RESULT script=$script passes=1 fails=0" }
+              else { Write-Host "RESULT script=$script passes=0 fails=1 exit=$code"; $failed += $script }
+            }
+          } else {
+            foreach ($script in $externalFixtureTests) { Write-Host "NOT RUN (external Rain v3.2 fixture URL not supplied): $script"; Add-Content acceptance-logs/not-run.txt "External Rain fixture not supplied: $script" }
+          }
+          if ($failed.Count) { throw "Acceptance failures: $($failed -join ', ')" }
+          Write-Host "RESULT background_test_scripts=$($backgroundTests.Count) status=COMPLETED; inspect per-script RESULT lines"
+          if ([string]::IsNullOrWhiteSpace($rainUrl)) { Write-Host "RESULT external_fixture_scripts=0 passes=0 fails=0 status=NOT_RUN" }
+      - name: Upload exact acceptance logs and result inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-fork-brief-acceptance-logs
+          path: |
+            acceptance-logs/
+            acceptance-logs-version.txt
+            blender-exe.sha256.txt
+            rain-evidence/
+            rain-packed-project.blend
+          if-no-files-found: warn
+          retention-days: 7

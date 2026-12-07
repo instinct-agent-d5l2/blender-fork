@@ -1,0 +1,38 @@
+diff --git a/scripts/startup/fork_unified_hierarchy.py b/scripts/startup/fork_unified_hierarchy.py
+--- a/scripts/startup/fork_unified_hierarchy.py
++++ b/scripts/startup/fork_unified_hierarchy.py
+@@ -205,6 +205,34 @@
+         layout.label(text="The hierarchy list is not a custom drop target.")
+         if hasattr(bpy.ops.fork, "asset_browser"):
+             layout.operator("fork.asset_browser", text="Open Native Asset Browser", icon="ASSET_MANAGER")
++        target = context.object
++        replacement_data = (
++            ("OBJECT", bpy.data.objects),
++            ("MATERIAL", bpy.data.materials),
++            ("WORLD", bpy.data.worlds),
++            ("COLLECTION", bpy.data.collections),
++        )
++        if hasattr(bpy.ops.fork, "replace_native_asset"):
++            assets_box = layout.box()
++            assets_box.label(text="Safe replacement", icon="FILE_REFRESH")
++            assets_box.label(text="Unsupported rig remaps are refused.")
++            count = 0
++            for kind, datablocks in replacement_data:
++                for asset in sorted(datablocks, key=lambda item: item.name.casefold()):
++                    if not asset.asset_data or (kind == "OBJECT" and asset == target):
++                        continue
++                    if kind == "OBJECT" and (target is None or target.type != "MESH" or asset.type != "MESH"):
++                        continue
++                    op = assets_box.operator("fork.replace_native_asset", text=kind.title() + ": " + asset.name)
++                    op.kind = kind
++                    op.name = asset.name
++                    count += 1
++                    if count >= 12:
++                        break
++                if count >= 12:
++                    break
++            if count == 0:
++                assets_box.label(text="No compatible marked assets in this project.")
+ 
+ classes = (FORK_OT_unified_object_select, FORK_OT_unified_visibility, FORK_OT_unified_sequence_select, FORK_PT_unified_hierarchy)
+ 

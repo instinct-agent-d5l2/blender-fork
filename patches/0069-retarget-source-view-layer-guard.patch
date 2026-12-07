@@ -1,0 +1,21 @@
+From: GPT code review
+Subject: [PATCH 0069] Require retarget source in active view layer
+
+Retarget constraints are evaluated in the active view layer. Reject source
+armature datablocks that are not members of that view layer, rather than
+allowing a source from another scene or an excluded collection to produce an
+incorrect or static bake. Add a refusal regression to verify_retarget.py.
+
+--- a/scripts/startup/fork_retarget.py
++++ b/scripts/startup/fork_retarget.py
+@@ -21,6 +21,10 @@
+ 
+ def _bake(context,source,target,pairs,start,end,root_location=False):
+     if not source or not target or source==target or source.type!='ARMATURE' or target.type!='ARMATURE':raise ValueError('Choose two distinct armatures')
++    # Constraints evaluate in the active view layer. A datablock selected from
++    # bpy.data.objects but absent from this view layer can otherwise be accepted
++    # as a source and produce a misleading/static bake.
++    if source.name not in context.view_layer.objects:raise ValueError('Source armature must be included in the current view layer')
+     if target.library or target.override_library or target.data.library or target.data.users>1:raise ValueError('Target must have local single-user armature data')
+     if context.object!=target or target.mode!='OBJECT':raise ValueError('Select target rig in Object Mode')
+     if start>end or end-start>2000:raise ValueError('Use a range of 1-2001 frames')

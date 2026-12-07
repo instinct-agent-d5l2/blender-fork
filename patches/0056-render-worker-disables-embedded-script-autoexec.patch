@@ -1,0 +1,11 @@
+--- a/scripts/startup/fork_render_queue.py
++++ b/scripts/startup/fork_render_queue.py
+@@ -94,7 +94,7 @@
+     global PROCESS,CURRENT
+     log=open(os.path.join(job['folder'],'render.log'),'ab')
+     try:
+-        PROCESS=subprocess.Popen([bpy.app.binary_path,'-b',job['snapshot'],'-S',job['scene'],'--python-exit-code','1','--python',os.path.join(job['folder'],'worker.py'),'--',job['folder']],stdout=log,stderr=subprocess.STDOUT)
++        PROCESS=subprocess.Popen([bpy.app.binary_path,'-b','--disable-autoexec',job['snapshot'],'-S',job['scene'],'--python-exit-code','1','--python',os.path.join(job['folder'],'worker.py'),'--',job['folder']],stdout=log,stderr=subprocess.STDOUT)
+     finally:log.close()
+     CURRENT=job;job['status']='STARTING'
+ 

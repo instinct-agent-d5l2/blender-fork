@@ -1,0 +1,19 @@
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -49,6 +49,16 @@
+             bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP')
+     except Exception:
+         pass
++    # redraw_timer alone re-swaps cached region textures; the topbar header
++    # draw re-executes only on a notifier. Emit a harmless scene notifier so
++    # save-state changes (SAVING / SAVED / FAILED) paint immediately without
++    # waiting for an input event.
++    try:
++        sc = bpy.context.scene
++        if sc is not None:
++            sc.frame_set(sc.frame_current)
++    except Exception:
++        pass
+ 
+ 
+ class FORK_OT_save(Operator):

@@ -1,0 +1,33 @@
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index 8d9df31..6bd8f07 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -3,6 +3,9 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ import bpy
++
++# FORK: marker for CI smoke test - the fork SAVE button patch is applied.
++FORK_TOPBAR_SAVE = True
+ from bpy.types import Header, Menu, Panel
+ 
+ from bpy.app.translations import (
+@@ -40,6 +43,18 @@ class TOPBAR_HT_upper_bar(Header):
+     def draw_right(self, context):
+         layout = self.layout
+ 
++        # FORK: wireframe top strip controls (brief 3). SAVE keeps its own row so
++        # the alert flag stays per-row: red while the file has unsaved changes,
++        # calm depressed state once saved. PLAY toggles playback, STOP cancels
++        # playback and returns to the start frame.
++        save_row = layout.row(align=True)
++        save_row.alert = bpy.data.is_dirty
++        save_row.operator("wm.save_mainfile", text="SAVE", icon='FILE_TICK', depress=not bpy.data.is_dirty)
++        ctrl_row = layout.row(align=True)
++        ctrl_row.operator("screen.animation_play", text="PLAY", icon='PLAY')
++        ctrl_row.operator("screen.animation_cancel", text="STOP", icon='REW')
++        layout.separator()
++
+         window = context.window
+         screen = context.screen
+         scene = window.scene

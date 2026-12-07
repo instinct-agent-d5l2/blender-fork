@@ -1,0 +1,72 @@
+diff --git a/scripts/startup/fork_animation_tracks.py b/scripts/startup/fork_animation_tracks.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_animation_tracks.py
+@@ -0,0 +1,67 @@
++"""Shared view of native object and facial NLA tracks, not copied strips."""
++import bpy
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty
++
++def _owners(scene,query=''):
++    for ob in sorted(scene.objects,key=lambda o:o.name.casefold()):
++        if query.casefold() not in ob.name.casefold():continue
++        if ob.animation_data:yield ob,'Object / rig',ob.animation_data
++        keys=getattr(ob.data,'shape_keys',None)
++        if keys and keys.animation_data:yield ob,'Face / shape keys',keys.animation_data
++
++class FORK_OT_open_animation_tracks(Operator):
++    bl_idname='fork.open_animation_tracks';bl_label='Edit Native Animation Tracks'
++    name:StringProperty()
++    def execute(self,context):
++        ob=context.scene.objects.get(self.name)
++        if not ob or ob.name not in context.view_layer.objects:self.report({'ERROR'},'Object is not in this view layer');return {'CANCELLED'}
++        if context.object and context.object.mode!='OBJECT':self.report({'ERROR'},'Return to Object Mode first');return {'CANCELLED'}
++        if ob.hide_select or ob.hide_get() or ob.hide_viewport:self.report({'ERROR'},'Unhide/unlock the object first');return {'CANCELLED'}
++        area=context.area
++        if not area or area.type not in {'SEQUENCE_EDITOR','NLA_EDITOR','DOPESHEET_EDITOR','GRAPH_EDITOR'}:self.report({'ERROR'},'Use this button in an animation timeline area');return {'CANCELLED'}
++        for old in context.selected_objects:old.select_set(False)
++        ob.select_set(True);context.view_layer.objects.active=ob
++        area.type='NLA_EDITOR';area.spaces.active.dopesheet.show_only_selected=True
++        return {'FINISHED'}
++
++class _TrackView:
++    bl_region_type='UI';bl_category='Scene';bl_label='Object and Face Animation Tracks'
++    def draw(self,context):
++        sc=context.scene;layout=self.layout
++        layout.prop(sc,'fork_animation_track_search',text='',icon='VIEWZOOM')
++        count=0
++        for ob,kind,anim in _owners(sc,sc.fork_animation_track_search):
++            count+=1
++            if count>30:continue
++            box=layout.box();box.label(text=ob.name);box.label(text=kind)
++            row=box.row();row.enabled=ob.library is None and ob.override_library is None and anim.id_data.library is None
++            op=row.operator('fork.open_animation_tracks',text='Edit in Native NLA');op.name=ob.name
++            if anim.action:
++                box.label(text='Active: '+anim.action.name)
++                row=box.row();row.enabled=ob.library is None and ob.override_library is None and anim.id_data.library is None
++                row.prop(anim,'action_influence',text='Active influence')
++            if not anim.nla_tracks:box.label(text='No NLA tracks')
++            for track in anim.nla_tracks:
++                b=box.box();row=b.row(align=True);row.enabled=ob.library is None and ob.override_library is None and anim.id_data.library is None
++                row.prop(track,'name',text='')
++                row.prop(track,'mute',text='',icon='CHECKBOX_DEHLT' if track.mute else 'CHECKBOX_HLT');row.prop(track,'is_solo',text='',icon='SOLO_ON' if track.is_solo else 'SOLO_OFF');row.prop(track,'lock',text='',icon='LOCKED' if track.lock else 'UNLOCKED')
++                if hasattr(bpy.types,'FORK_OT_copy_native_track'):
++                    row=b.row();row.enabled=ob==context.object and ob.library is None and anim.id_data.library is None
++                    op=row.operator('fork.copy_native_track',text='Copy Track (muted)',icon='DUPLICATE');op.name=track.name;op.owner_kind='FACE' if kind=='Face / shape keys' else 'OBJECT'
++                for strip in track.strips:
++                    b.label(text=strip.name+' | '+str(round(strip.frame_start,2))+' - '+str(round(strip.frame_end,2)))
++        if not count:layout.label(text='No matching animated objects')
++        if count>30:layout.label(text='First 30 owners. Narrow search.')
++        layout.label(text='Native NLA data, not video strips.')
++        layout.label(text='Audio/events: other editors.')
++
++class FORK_PT_sequence_animation_tracks(_TrackView,Panel):bl_space_type='SEQUENCE_EDITOR'
++class FORK_PT_nla_animation_tracks(_TrackView,Panel):bl_space_type='NLA_EDITOR'
++
++def register():
++    if getattr(bpy,'_fork_animation_tracks_registered',False):return
++    bpy.types.Scene.fork_animation_track_search=StringProperty(options={'TEXTEDIT_UPDATE'})
++    for c in (FORK_OT_open_animation_tracks,FORK_PT_sequence_animation_tracks,FORK_PT_nla_animation_tracks):bpy.utils.register_class(c)
++    bpy._fork_animation_tracks_registered=True
++register()

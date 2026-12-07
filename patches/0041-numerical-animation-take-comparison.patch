@@ -1,0 +1,95 @@
+diff --git a/scripts/startup/fork_take_compare.py b/scripts/startup/fork_take_compare.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_take_compare.py
+@@ -0,0 +1,90 @@
++"""Numerical two-take comparison on a clean rig, restoring all sampled state."""
++import bpy,re,math
++from bpy.types import Operator,Panel
++from bpy.props import StringProperty,IntProperty
++
++def _compare(context,a,b,start,end,step):
++    rig=context.object
++    if not rig or rig.type!='ARMATURE' or rig.library or rig.override_library:raise ValueError('Select a local armature')
++    if not a or not b or a==b:raise ValueError('Choose two distinct native Actions')
++    if step<1 or start>end or (end-start)//step>500:raise ValueError('Use 1-501 sample frames')
++    if rig.constraints or any(p.constraints for p in rig.pose.bones):raise ValueError('Use a clean rig copy without constraints')
++    anim=rig.animation_data
++    if anim and (anim.nla_tracks or anim.drivers or anim.use_tweak_mode):raise ValueError('Use a single-Action rig without NLA/drivers')
++    pattern=re.compile(r'^pose\.bones\["(?:[^"\\]|\\.)*"\]\.(location|rotation_euler|rotation_quaternion|rotation_axis_angle|scale)$')
++    for action in (a,b):
++        if not action.fcurves:raise ValueError('Action has no curves')
++        for curve in action.fcurves:
++            if not pattern.fullmatch(curve.data_path):raise ValueError('Only pose transform Actions are supported')
++            try:rig.path_resolve(curve.data_path)
++            except (ValueError,KeyError):raise ValueError('Action does not match this rig: '+curve.data_path)
++    names=[p.name for p in context.selected_pose_bones] if rig.mode=='POSE' else [p.name for p in rig.pose.bones]
++    if not names:raise ValueError('Select pose bones or use Object Mode for all bones')
++    frames=list(range(start,end+1,step))
++    if len(frames)*len(names)>50000:raise ValueError('Limit is 50000 bone samples. Select fewer bones or a larger step')
++    scene=context.scene;frame=scene.frame_current;sub=scene.frame_subframe
++    existed=anim is not None
++    if not anim:anim=rig.animation_data_create()
++    original=anim.action;use_nla=anim.use_nla;blend=anim.action_blend_type;influence=anim.action_influence;extrapolation=anim.action_extrapolation;fake={action:action.use_fake_user for action in {a,b,original} if action}
++    baseline={p.name:(p.rotation_mode,p.matrix_basis.copy()) for p in rig.pose.bones};samples=[]
++    try:
++        for action in (a,b):
++            # Each take starts from the same baseline, including channels it does not key.
++            anim.action=None
++            for name,(mode,matrix) in baseline.items():rig.pose.bones[name].rotation_mode=mode;rig.pose.bones[name].matrix_basis=matrix
++            anim.action=action;anim.use_nla=False;anim.action_blend_type='REPLACE';anim.action_influence=1;anim.action_extrapolation='HOLD';sample={}
++            for f in frames:
++                scene.frame_set(f);context.view_layer.update();e=rig.evaluated_get(context.evaluated_depsgraph_get())
++                sample[f]={n:(e.matrix_world@e.pose.bones[n].matrix).copy() for n in names}
++            samples.append(sample)
++    finally:
++        anim.action=None
++        for name,(mode,matrix) in baseline.items():rig.pose.bones[name].rotation_mode=mode;rig.pose.bones[name].matrix_basis=matrix
++        anim.action=original;anim.use_nla=use_nla;anim.action_blend_type=blend;anim.action_influence=influence;anim.action_extrapolation=extrapolation
++        for action,value in fake.items():action.use_fake_user=value
++        if not existed:rig.animation_data_clear()
++        scene.frame_set(frame,subframe=sub);context.view_layer.update()
++    rows=[]
++    for f in frames:
++        for n in names:
++            ma,mb=samples[0][f][n],samples[1][f][n]
++            distance=(ma.translation-mb.translation).length
++            angle=math.degrees(ma.to_quaternion().rotation_difference(mb.to_quaternion()).angle)
++            scale=(ma.to_scale()-mb.to_scale()).length
++            rows.append((f,n,distance,angle,scale))
++    return rows
++
++class FORK_OT_take_compare(Operator):
++    bl_idname='fork.take_compare';bl_label='Compare Two Animation Takes'
++    action_a:StringProperty(name='Take A');action_b:StringProperty(name='Take B')
++    start:IntProperty(name='Start',default=1);end:IntProperty(name='End',default=48);step:IntProperty(name='Sample step',default=1,min=1)
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=460)
++    def draw(self,context):
++        for p in ('action_a','action_b'):self.layout.prop_search(self,p,bpy.data,'actions')
++        for p in ('start','end','step'):self.layout.prop(self,p)
++        self.layout.label(text='Clean pose-transform rig. Selected pose bones or all.')
++        self.layout.label(text='World-transform deltas, not artistic quality scoring.')
++    def execute(self,context):
++        try:rows=_compare(context,bpy.data.actions.get(self.action_a),bpy.data.actions.get(self.action_b),self.start,self.end,self.step)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        text=bpy.data.texts.new('Animation take comparison')
++        lines=['TAKE COMPARISON: '+self.action_a+' vs '+self.action_b,'Sampled world transforms only. No contact intent or artistic quality score.','frame | bone | distance | rotation degrees | scale delta']
++        lines+=['%d | %s | %.6f | %.4f | %.6f'%row for row in rows]
++        text.write('\n'.join(lines))
++        self.report({'INFO'},str(len(rows))+' samples in Text Editor: '+text.name)
++        return {'FINISHED'}
++
++class FORK_PT_take_compare(Panel):
++    bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='Animation';bl_label='Animation Take Comparison'
++    @classmethod
++    def poll(cls,context):return context.object and context.object.type=='ARMATURE'
++    def draw(self,context):
++        self.layout.operator('fork.take_compare',icon='ACTION')
++        self.layout.label(text='Numerical sampled bone transforms.')
++        self.layout.label(text='Current Action/frame/pose restored.')
++
++def register():
++    if getattr(bpy,'_fork_take_compare_registered',False):return
++    for c in (FORK_OT_take_compare,FORK_PT_take_compare):bpy.utils.register_class(c)
++    bpy._fork_take_compare_registered=True
++register()

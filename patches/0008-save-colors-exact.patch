@@ -1,0 +1,38 @@
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index d48213c..992cb6d 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -15,13 +15,9 @@ from bpy.app.translations import (
+ 
+ 
+ # FORK: save-status state machine (brief 3, "Save System").
+-# States: IDLE (nothing unsaved), DIRTY (unsaved changes, alert channel),
+-# SAVED (brief confirmation after a successful save), FAILED (save error).
+-# Stock Blender's Python UI only offers the alert (red) and depress (blue)
+-# channels per button, so the brief's exact orange/blue/green/red palette is
+-# approximated: unsaved = alert (theme orange-red), saved = depressed blue
+-# with SAVED text, failed = alert with SAVE ! and an error report.
+-# True green/orange fills need C++ widget work (interface_widgets.cc).
++# Exact palette via the fork's C++ alert flags (patch 0007):
++# orange = unsaved changes (alert_orange), green = saved (alert_green),
++# red = saving failed (alert), plain = clean.
+ _FORK_SAVE_STATE = 'IDLE'
+ 
+ 
+@@ -107,12 +103,13 @@ class TOPBAR_HT_upper_bar(Header):
+             save_row.alert = True
+             save_row.operator("fork.save_mainfile", text="SAVE !", icon='ERROR')
+         elif save_state == 'SAVED' and not is_dirty:
+-            save_row.operator("fork.save_mainfile", text="SAVED", icon='CHECKMARK', depress=True)
++            save_row.alert_green = True
++            save_row.operator("fork.save_mainfile", text="SAVED", icon='CHECKMARK')
+         elif is_dirty:
+-            save_row.alert = True
++            save_row.alert_orange = True
+             save_row.operator("fork.save_mainfile", text="SAVE", icon='FILE_TICK')
+         else:
+-            save_row.operator("fork.save_mainfile", text="SAVE", icon='FILE_TICK', depress=True)
++            save_row.operator("fork.save_mainfile", text="SAVE", icon='FILE_TICK')
+         ctrl_row = layout.row(align=True)
+         ctrl_row.operator("screen.animation_play", text="PLAY", icon='PLAY')
+         ctrl_row.operator("screen.animation_cancel", text="STOP", icon='REW')

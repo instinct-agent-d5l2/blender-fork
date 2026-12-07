@@ -1,0 +1,66 @@
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -19,6 +19,7 @@
+ # orange = unsaved changes (alert_orange), green = saved (alert_green),
+ # red = saving failed (alert), plain = clean.
+ _FORK_SAVE_STATE = 'IDLE'
++_FORK_SAVE_HEADERS = {}
+ 
+ 
+ def _fork_save_reset():
+@@ -33,6 +34,9 @@
+     # Tagging alone misses global headers. Emit the scene notifier before
+     # the redraw and use one draw, not the benchmark operator's default ten.
+     try:
++        for key, area in list(_FORK_SAVE_HEADERS.items()):
++            try:area.tag_redraw()
++            except ReferenceError:_FORK_SAVE_HEADERS.pop(key,None)
+         sc = bpy.context.scene
+         if sc is not None:
+             sc.frame_set(sc.frame_current)
+@@ -44,6 +48,17 @@
+         pass
+ 
+ 
++def _fork_deferred_save_redraw():
++    _fork_force_redraw()
++    return None
++
++
++def _fork_save_result_redraw():
++    _fork_force_redraw()
++    if not bpy.app.timers.is_registered(_fork_deferred_save_redraw):
++        bpy.app.timers.register(_fork_deferred_save_redraw,first_interval=0.05)
++
++
+ class FORK_OT_save(Operator):
+     bl_idname = "fork.save_mainfile"
+     bl_label = "Save"
+@@ -58,7 +73,7 @@
+         except Exception as e:
+             _FORK_SAVE_STATE = 'FAILED'
+             self.report({'ERROR'}, "Save failed: %s" % e)
+-            _fork_force_redraw()
++            _fork_save_result_redraw()
+             return {'CANCELLED'}
+         if 'FINISHED' in result:
+             _FORK_SAVE_STATE = 'SAVED'
+@@ -66,8 +81,8 @@
+         else:
+             _FORK_SAVE_STATE = 'FAILED'
+             self.report({'ERROR'}, "Save failed: the file could not be written")
+-        _fork_force_redraw()
+-        return {'FINISHED'}
++        _fork_save_result_redraw()
++        return {'FINISHED'} if 'FINISHED' in result else {'CANCELLED'}
+ 
+ 
+ class TOPBAR_HT_upper_bar(Header):
+@@ -101,6 +116,7 @@
+             layout.operator("screen.back_to_previous", icon='SCREEN_BACK', text="Back to Previous")
+ 
+     def draw_right(self, context):
++        _FORK_SAVE_HEADERS[context.area.as_pointer()] = context.area
+         layout = self.layout
+ 
+         # FORK: wireframe top strip controls (brief 3). SAVE keeps its own row so

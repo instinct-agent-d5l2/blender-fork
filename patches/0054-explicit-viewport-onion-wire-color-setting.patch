@@ -1,0 +1,13 @@
+--- a/scripts/startup/fork_onion_skin.py
++++ b/scripts/startup/fork_onion_skin.py
+@@ -72,6 +72,10 @@
+         self.layout.operator('fork.onion_clear',icon='TRASH')
+         self.layout.label(text='Static evaluated-mesh snapshots.')
+         self.layout.label(text='Recapture after edits.')
++        if context.space_data.type=='VIEW_3D':
++            self.layout.prop(context.space_data.shading,'wireframe_color_type',text='Wire colors')
++            self.layout.label(text='Object: blue before, orange after.')
++            self.layout.label(text='Changes all wires in this viewport only.')
+ 
+ def register():
+     if getattr(bpy,'_fork_onion_registered',False):return

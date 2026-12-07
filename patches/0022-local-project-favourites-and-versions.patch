@@ -1,0 +1,161 @@
+diff --git a/scripts/startup/fork_projects.py b/scripts/startup/fork_projects.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/startup/fork_projects.py
+@@ -0,0 +1,156 @@
++"""Local project favourites and explicit version snapshots. No auto-overwrite."""
++import bpy,os,json,tempfile,datetime,hashlib,shutil,uuid
++from bpy.types import Operator,Menu
++from bpy.props import StringProperty,BoolProperty
++
++def _config_dir():
++    return bpy.utils.user_resource('CONFIG',path='fork_projects',create=True)
++
++def _read():
++    path=os.path.join(_config_dir(),'favourites.json')
++    if not os.path.exists(path):return []
++    with open(path,encoding='utf8') as f:data=json.load(f)
++    if not isinstance(data,list) or any(not isinstance(p,str) for p in data):raise ValueError('Favourites file is invalid')
++    return data
++
++def _favourite(path,remove=False):
++    if not path:raise ValueError('Save this project before adding it to favourites')
++    path=os.path.realpath(path)
++    if not os.path.isfile(path):raise ValueError('Project file does not exist')
++    items=_read();key=os.path.normcase(path)
++    items=[p for p in items if os.path.normcase(os.path.realpath(p))!=key]
++    if not remove:items.append(path)
++    out=os.path.join(_config_dir(),'favourites.json')
++    with open(out+'.tmp','w',encoding='utf8') as f:json.dump(items,f)
++    os.replace(out+'.tmp',out)
++    return items
++
++def _history_folder(project):
++    if not project:raise ValueError('Save this project before creating a version snapshot')
++    identity=hashlib.sha256(os.path.normcase(os.path.realpath(project)).encode()).hexdigest()[:24]
++    return os.path.join(_config_dir(),'history',identity)
++
++def _snapshot(project,label):
++    folder=_history_folder(project);os.makedirs(folder,exist_ok=True)
++    stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
++    path=os.path.join(folder,stamp+'.blend')
++    original=bpy.data.filepath
++    result=bpy.ops.wm.save_as_mainfile(filepath=path,copy=True,relative_remap=True,check_existing=False)
++    if result!={'FINISHED'} or not os.path.isfile(path):raise RuntimeError('Snapshot could not be saved')
++    if bpy.data.filepath!=original:raise RuntimeError('Snapshot unexpectedly changed the open project path')
++    with open(path+'.json','w',encoding='utf8') as f:json.dump({'label':label,'created_utc':stamp,'project':os.path.realpath(project)},f)
++    return path
++
++def _versions(project):
++    folder=_history_folder(project)
++    if not os.path.isdir(folder):return []
++    result=[]
++    for name in sorted(os.listdir(folder),reverse=True):
++        if not name.endswith('.blend') or name.startswith('recovered-'):continue
++        path=os.path.join(folder,name);label=''
++        try:
++            with open(path+'.json',encoding='utf8') as f:label=json.load(f).get('label','')
++        except (OSError,ValueError):pass
++        result.append((path,label))
++    return result
++
++def _recovery_copy(path):
++    # Same directory preserves snapshot-relative external asset references.
++    copy=os.path.join(os.path.dirname(path),'recovered-'+uuid.uuid4().hex+'.blend')
++    shutil.copyfile(path,copy)
++    return copy
++
++class FORK_OT_project_favourite(Operator):
++    bl_idname='fork.project_favourite';bl_label='Add Current Project to Favourites'
++    def execute(self,context):
++        try:_favourite(bpy.data.filepath)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Project added to local favourites');return {'FINISHED'}
++
++class FORK_OT_project_unfavourite(Operator):
++    bl_idname='fork.project_unfavourite';bl_label='Remove Current Project from Favourites'
++    def execute(self,context):
++        try:_favourite(bpy.data.filepath,remove=True)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return {'FINISHED'}
++
++class FORK_OT_project_snapshot(Operator):
++    bl_idname='fork.project_snapshot';bl_label='Save Version Snapshot'
++    bl_description='Save a separate .blend version copy without replacing the open project or older snapshots'
++    label:StringProperty(name='Version note',default='')
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=420)
++    def draw(self,context):
++        self.layout.prop(self,'label')
++        self.layout.label(text='Separate version copy in local configuration.')
++        self.layout.label(text='External assets are not automatically packed.')
++    def execute(self,context):
++        try:_snapshot(bpy.data.filepath,self.label)
++        except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        self.report({'INFO'},'Version snapshot saved; current project path kept');return {'FINISHED'}
++
++class FORK_OT_project_open(Operator):
++    bl_idname='fork.project_open';bl_label='Open Project Copy'
++    bl_description='Open this file after confirmation. Unsaved changes will be replaced; save them first'
++    filepath:StringProperty(subtype='FILE_PATH')
++    snapshot:BoolProperty(default=False,options={'HIDDEN'})
++    def invoke(self,context,event):return context.window_manager.invoke_props_dialog(self,width=460)
++    def draw(self,context):
++        self.layout.label(text='This opens a different file in the current window.',icon='ERROR')
++        self.layout.label(text='Unsaved changes will be replaced. Cancel and save them first.')
++        self.layout.label(text=os.path.basename(self.filepath))
++        if self.snapshot:self.layout.label(text='A new recovery copy opens; the stored version stays untouched.')
++    def execute(self,context):
++        if not os.path.isfile(self.filepath):self.report({'ERROR'},'Project file is missing');return {'CANCELLED'}
++        if bpy.data.is_dirty:
++            self.report({'ERROR'},'Save current changes before opening another project or snapshot')
++            return {'CANCELLED'}
++        try:path=_recovery_copy(self.filepath) if self.snapshot else self.filepath
++        except OSError as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
++        return bpy.ops.wm.open_mainfile(filepath=path)
++
++class FORK_MT_project_favourites(Menu):
++    bl_label='Project Favourites'
++    def draw(self,context):
++        self.layout.operator('fork.project_favourite',icon='SOLO_ON')
++        self.layout.operator('fork.project_unfavourite',icon='X')
++        self.layout.separator()
++        try:items=_read()
++        except Exception as e:self.layout.label(text=str(e),icon='ERROR');return
++        if not items:self.layout.label(text='No favourites yet')
++        for path in items:
++            row=self.layout.row();row.enabled=os.path.isfile(path)
++            row.operator_context='INVOKE_DEFAULT'
++            op=row.operator('fork.project_open',text=os.path.basename(path),icon='FILE_BLEND');op.filepath=path
++
++class FORK_MT_project_history(Menu):
++    bl_label='Project Version History'
++    def draw(self,context):
++        self.layout.operator('fork.project_snapshot',icon='FILE_BACKUP')
++        self.layout.separator()
++        try:versions=_versions(bpy.data.filepath)
++        except Exception as e:self.layout.label(text=str(e),icon='INFO');return
++        if not versions:self.layout.label(text='No version snapshots for this project')
++        for path,label in versions[:30]:
++            self.layout.operator_context='INVOKE_DEFAULT'
++            text=os.path.basename(path).removesuffix('.blend')+(' '+label if label else '')
++            op=self.layout.operator('fork.project_open',text=text,icon='FILE_BLEND');op.filepath=path;op.snapshot=True
++        if len(versions)>30:self.layout.label(text='Showing newest 30 snapshots')
++
++def _menu(self,context):
++    self.layout.separator()
++    self.layout.menu('FORK_MT_project_favourites',icon='SOLO_ON')
++    self.layout.menu('FORK_MT_project_history',icon='FILE_BACKUP')
++
++classes=(FORK_OT_project_favourite,FORK_OT_project_unfavourite,FORK_OT_project_snapshot,FORK_OT_project_open,FORK_MT_project_favourites,FORK_MT_project_history)
++_installed=False
++def _install():
++    global _installed
++    if not hasattr(bpy.types,'TOPBAR_MT_file'):return .1
++    bpy.types.TOPBAR_MT_file.append(_menu);_installed=True;return None
++
++def register():
++    if getattr(bpy,'_fork_projects_registered',False):return
++    for cls in classes:bpy.utils.register_class(cls)
++    bpy.app.timers.register(_install,first_interval=.1)
++    bpy._fork_projects_registered=True
++register()
