@@ -1,6 +1,6 @@
 # Blender fork: Animation and Cinematics
 
-Work-in-progress Blender 4.2.23 LTS fork for two primary workspaces using native Blender data. The complete development brief is not finished. Source patches now extend through 0066; this source state has not yet been built or packaged. Repository private; no public release or listing is authorized.
+Work-in-progress Blender 4.2.23 LTS fork for two primary workspaces using native Blender data. The complete development brief is not finished. Source patches now extend through 0066; this source state has not yet been built or packaged. Public repository for building and testing; no release is published.
 
 - [Build, test and package instructions](docs/BUILD.md)
 - [Compatibility and open acceptance limits](docs/COMPATIBILITY.md)
