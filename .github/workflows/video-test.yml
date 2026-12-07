@@ -1,0 +1,64 @@
+name: Video test of Windows build
+'on':
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run id holding the blender-fork-windows-portable artifact
+        required: true
+        default: '47880243122'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  video:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: blender-fork-windows-portable
+        path: dl
+        run-id: ${{ inputs.run_id }}
+        github-token: ${{ github.token }}
+    - name: Extract
+      shell: pwsh
+      run: |
+        Get-ChildItem dl -Recurse | Select-Object -First 5 | ForEach-Object FullName
+        Expand-Archive -Path (Get-ChildItem dl -Filter *.zip -Recurse | Select-Object -First 1).FullName -DestinationPath "$env:GITHUB_WORKSPACE\install"
+        $exe = Get-ChildItem "$env:GITHUB_WORKSPACE\install" -Filter blender.exe -Recurse | Select-Object -First 1
+        "BLENDER_DIR=$($exe.DirectoryName)" | Add-Content $env:GITHUB_ENV
+    - name: Software OpenGL (Mesa llvmpipe) for the GPU-less runner
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        gh release download --repo pal1000/mesa-dist-win --pattern '*release-msvc.7z' --dir mesa
+        7z x (Get-ChildItem mesa -Filter *.7z | Select-Object -First 1).FullName -omesa\x -y | Out-Null
+        Get-ChildItem mesa\x\x64 | Select-Object -ExpandProperty Name
+        Copy-Item mesa\x\x64\opengl32.dll,mesa\x\x64\libgallium_wgl.dll,mesa\x\x64\libglapi.dll $env:BLENDER_DIR -Force
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Install ffmpeg
+      shell: pwsh
+      run: choco install ffmpeg --yes --no-progress
+    - name: Record the running app
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force out | Out-Null
+        $env:GALLIUM_DRIVER = 'llvmpipe'
+        $env:MESA_GL_VERSION_OVERRIDE = '4.5'
+        $env:MESA_GLSL_VERSION_OVERRIDE = '450'
+        $p = Start-Process -FilePath "$env:BLENDER_DIR\blender.exe" -ArgumentList '--python', "$env:GITHUB_WORKSPACE\tools\video_driver.py" -RedirectStandardOutput out\blender-out.txt -RedirectStandardError out\blender-err.txt -PassThru
+        Start-Sleep -Seconds 12
+        Write-Host "blender running: $(-not $p.HasExited)"
+        ffmpeg -y -f gdigrab -framerate 10 -i desktop -frames:v 1 out\screen-check.png
+        ffmpeg -y -f gdigrab -framerate 10 -t 16 -i desktop -vf "scale=640:-2,fps=8" -c:v libx264 -preset slow -b:v 130k -maxrate 160k -bufsize 320k -pix_fmt yuv420p -an -movflags +faststart out\blender-fork-test.mp4
+        Get-Item out\blender-fork-test.mp4 | Select-Object Name, Length
+        Write-Host "blender still running: $(-not $p.HasExited)"
+        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: blender-fork-video-test
+        path: out/
+        retention-days: 7
