@@ -75,8 +75,12 @@ jobs:
             Start-Sleep -Milliseconds 800
             [W.U]::SetCursorPos(700,150) | Out-Null
             Start-Sleep -Seconds 2
+            [W.U]::SetCursorPos([int]$x-6,[int]$y-6) | Out-Null
+            Start-Sleep -Milliseconds 700
+            [W.U]::SetCursorPos([int]$x-2,[int]$y-2) | Out-Null
+            Start-Sleep -Milliseconds 300
             [W.U]::SetCursorPos([int]$x,[int]$y) | Out-Null
-            Start-Sleep -Milliseconds 400
+            Start-Sleep -Milliseconds 600
             [W.U]::mouse_event(2,0,0,0,0); Start-Sleep -Milliseconds 100; [W.U]::mouse_event(4,0,0,0,0)
           } | Out-Null
         }
