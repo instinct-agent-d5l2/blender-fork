@@ -41,6 +41,7 @@ jobs:
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force out, D:\tmp\fork | Out-Null
+        Copy-Item "$env:GITHUB_WORKSPACE\fork-assets\fork_ui_addon.py" D:\tmp\fork\ -Force
         $env:GALLIUM_DRIVER = 'llvmpipe'
         $env:MESA_GL_VERSION_OVERRIDE = '4.5'
         $env:MESA_GLSL_VERSION_OVERRIDE = '450'
