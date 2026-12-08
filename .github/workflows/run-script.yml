@@ -1,0 +1,38 @@
+name: Run one script on the Windows build
+'on':
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build run id with the blender-fork-windows-portable artifact
+        required: true
+      script:
+        description: Script path in repo, e.g. tools/verify_runtime.py
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  run:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: blender-fork-windows-portable
+        path: dl
+        run-id: ${{ inputs.run_id }}
+        github-token: ${{ github.token }}
+    - shell: pwsh
+      run: |
+        Expand-Archive -Path (Get-ChildItem dl -Filter *.zip -Recurse | Select-Object -First 1).FullName -DestinationPath install
+        $exe = (Get-ChildItem install -Filter blender.exe -Recurse | Select-Object -First 1).FullName
+        New-Item -ItemType Directory -Force out | Out-Null
+        & $exe -b --factory-startup --python-exit-code 1 --python "${{ inputs.script }}" *> out\script.log
+        "exit=$LASTEXITCODE" | Add-Content out\script.log
+        Get-Content out\script.log -Tail 60
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: script-log
+        path: out/
