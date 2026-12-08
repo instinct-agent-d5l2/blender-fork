@@ -27,23 +27,93 @@ BOOT = {
     'started': None,
     'attempts': 0,
 }
+ADDON_WAIT = {
+    'started': None,
+    'attempts': 0,
+}
 
 B = {}
 
-# A wider left Outliner than the previous 17% split.
 LEFT_SPLIT_FACTOR = 0.24
 
-# Wait up to 60 seconds for the GUI window and screen.
 BOOT_POLL_INTERVAL = 0.5
 BOOT_TIMEOUT = 60.0
 
+ADDON_POLL_INTERVAL = 0.5
+ADDON_TIMEOUT = 30.0
+
+
+def log_windows(step):
+    """Log every current window and its screen, without retaining either."""
+    try:
+        wm = bpy.context.window_manager
+        windows = list(wm.windows) if wm is not None else []
+
+        if not windows:
+            log(step, 'windows: <none>')
+            return
+
+        for i, window in enumerate(windows):
+            try:
+                screen = window.screen
+                screen_name = screen.name if screen is not None else '<None>'
+            except Exception as e:
+                screen_name = '<error: ' + str(e) + '>'
+
+            log(
+                step,
+                'window',
+                i,
+                'screen=',
+                screen_name,
+            )
+
+    except Exception as e:
+        log(step, 'window enumeration failed:', e)
+
 
 def win():
-    return bpy.context.window_manager.windows[0]
+    """
+    Resolve a usable window afresh on every call.
+
+    Prefer the current context window when it belongs to the current window
+    manager and has a screen. Otherwise use the first current window with
+    a non-None screen. Never retain a window between calls.
+    """
+    wm = bpy.context.window_manager
+
+    if wm is None:
+        raise RuntimeError('Window manager is not available')
+
+    windows = list(wm.windows)
+
+    if not windows:
+        raise RuntimeError('No Blender GUI windows are available')
+
+    context_window = bpy.context.window
+
+    if context_window is not None:
+        for window in windows:
+            if window == context_window:
+                if window.screen is not None:
+                    return window
+                break
+
+    for window in windows:
+        if window.screen is not None:
+            return window
+
+    raise RuntimeError('No Blender GUI window currently has a screen')
 
 
 def areas():
-    return list(win().screen.areas)
+    window = win()
+    screen = window.screen
+
+    if screen is None:
+        raise RuntimeError('Resolved window has no screen')
+
+    return list(screen.areas)
 
 
 def wregion(area):
@@ -54,33 +124,47 @@ def ageo(a):
     return (a.type, a.x, a.y, a.width, a.height)
 
 
-# --- Script-context only (never from timer): redraw_timer pumps events. ---
+# --- Script-context only: redraw_timer pumps events. ---
 def redraw(n=2):
     for _ in range(n):
         try:
-            scr = win().screen
+            window = win()
+            screen = window.screen
+
+            if screen is None:
+                raise RuntimeError('No screen available for redraw')
+
+            area = screen.areas[0]
+
             with bpy.context.temp_override(
-                window=win(),
-                screen=scr,
-                area=scr.areas[0],
-                region=wregion(scr.areas[0]),
+                window=window,
+                screen=screen,
+                area=area,
+                region=wregion(area),
             ):
                 bpy.ops.wm.redraw_timer(
                     type='DRAW_WIN_SWAP',
                     iterations=1,
                 )
-        except Exception:
-            pass
+
+        except Exception as e:
+            log('redraw failed:', e)
 
     time.sleep(0.15)
 
 
 def split_area(area, direction, factor, flush=True):
-    before = set(areas())
+    window = win()
+    screen = window.screen
+
+    if screen is None:
+        raise RuntimeError('No screen available for area split')
+
+    before = set(screen.areas)
 
     with bpy.context.temp_override(
-        window=win(),
-        screen=win().screen,
+        window=window,
+        screen=screen,
         area=area,
         region=wregion(area),
     ):
@@ -89,7 +173,9 @@ def split_area(area, direction, factor, flush=True):
             factor=factor,
         )
 
-    new = [a for a in areas() if a not in before]
+    # Re-resolve the window and screen after the operator.
+    after_areas = areas()
+    new = [a for a in after_areas if a not in before]
 
     if flush:
         redraw()
@@ -108,9 +194,15 @@ def split_area(area, direction, factor, flush=True):
 
 
 def close_area(area):
+    window = win()
+    screen = window.screen
+
+    if screen is None:
+        raise RuntimeError('No screen available for area close')
+
     with bpy.context.temp_override(
-        window=win(),
-        screen=win().screen,
+        window=window,
+        screen=screen,
         area=area,
         region=wregion(area),
     ):
@@ -143,6 +235,10 @@ def collapse(flush=True):
     ]
 
     rest = [a for a in ars if a not in chrome]
+
+    if not rest:
+        raise RuntimeError('No main editor area available to collapse')
+
     main = max(rest, key=lambda a: a.width * a.height)
 
     for a in rest:
@@ -170,7 +266,10 @@ def build_animation_scriptctx():
 
     bottom = split_area(main, 'HORIZONTAL', 0.24)
 
-    if bottom and bottom.y > main.y:
+    if bottom is None:
+        raise RuntimeError('Could not create Animation bottom area')
+
+    if bottom.y > main.y:
         main, bottom = bottom, main
 
     bottom.type = 'DOPESHEET_EDITOR'
@@ -183,7 +282,10 @@ def build_animation_scriptctx():
         LEFT_SPLIT_FACTOR,
     )
 
-    if leftcol and leftcol.x > main.x:
+    if leftcol is None:
+        raise RuntimeError('Could not create Animation Outliner area')
+
+    if leftcol.x > main.x:
         main, leftcol = leftcol, main
 
     leftcol.type = 'OUTLINER'
@@ -192,7 +294,10 @@ def build_animation_scriptctx():
 
     rcol = split_area(main, 'VERTICAL', 0.76)
 
-    if rcol and rcol.x < main.x:
+    if rcol is None:
+        raise RuntimeError('Could not create Animation Properties area')
+
+    if rcol.x < main.x:
         main, rcol = rcol, main
 
     rcol.type = 'PROPERTIES'
@@ -202,9 +307,12 @@ def build_animation_scriptctx():
 
 
 def script_setup():
-    install_addon()
-
+    # Addon installation is deliberately NOT performed here.
+    # It has its own timer callback and screen-recovery wait.
     allws = list(bpy.data.workspaces)
+
+    if not allws:
+        raise RuntimeError('No workspaces exist')
 
     ws_keep = next(
         (w for w in allws if w.name == 'Layout'),
@@ -223,11 +331,17 @@ def script_setup():
     ws_keep.name = 'Animation'
     build_animation_scriptctx()
 
+    window = win()
+    screen = window.screen
+
+    if screen is None:
+        raise RuntimeError('No screen available for workspace duplication')
+
     before = set(bpy.data.workspaces)
 
     with bpy.context.temp_override(
-        window=win(),
-        screen=win().screen,
+        window=window,
+        screen=screen,
         area=areas()[0],
         region=wregion(areas()[0]),
     ):
@@ -239,7 +353,9 @@ def script_setup():
     ]
 
     if not copies:
-        raise RuntimeError('Workspace duplication produced no new workspace')
+        raise RuntimeError(
+            'Workspace duplication produced no new workspace'
+        )
 
     copies[0].name = 'Cinematics'
 
@@ -256,11 +372,10 @@ def save_outputs():
     os.makedirs(TEMPLATE_DIR, exist_ok=True)
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
 
-    # The active workspace is Animation when this function is called.
+    # Animation is active when this function is called.
     bpy.ops.wm.save_userpref()
     bpy.ops.wm.save_homefile(filepath=STARTUP_BLEND)
 
-    # Write each workspace and its referenced screen data.
     for workspace_name in ('Animation', 'Cinematics'):
         workspace = bpy.data.workspaces.get(workspace_name)
 
@@ -315,6 +430,7 @@ def save_outputs():
 
 def timer_tick():
     n = PHASE['n']
+    log_windows('build phase ' + str(n))
 
     try:
         if n == 1:
@@ -331,7 +447,7 @@ def timer_tick():
             log(
                 'tick2 active:',
                 win().workspace.name,
-                [a.type for a in win().screen.areas],
+                [a.type for a in areas()],
             )
 
             B['main'] = collapse(flush=False)
@@ -346,11 +462,13 @@ def timer_tick():
                 flush=False,
             )
 
+            if bottom is None:
+                raise RuntimeError(
+                    'Could not create Cinematics bottom area'
+                )
+
             B['main'] = main
             B['bottom'] = bottom
-
-            if bottom is None:
-                raise RuntimeError('Could not create Cinematics bottom area')
 
         elif n == 4:
             B['bottom'].type = 'SEQUENCE_EDITOR'
@@ -364,11 +482,13 @@ def timer_tick():
                 flush=False,
             )
 
+            if leftcol is None:
+                raise RuntimeError(
+                    'Could not create Cinematics Outliner area'
+                )
+
             B['main'] = main
             B['leftcol'] = leftcol
-
-            if leftcol is None:
-                raise RuntimeError('Could not create Cinematics Outliner area')
 
         elif n == 5:
             B['leftcol'].type = 'OUTLINER'
@@ -383,38 +503,46 @@ def timer_tick():
                 flush=False,
             )
 
+            if rcol is None:
+                raise RuntimeError(
+                    'Could not create Cinematics Properties area'
+                )
+
             B['main'] = main
             B['rcol'] = rcol
-
-            if rcol is None:
-                raise RuntimeError('Could not create Cinematics Properties area')
 
         elif n == 6:
             B['rcol'].type = 'PROPERTIES'
 
             log(
                 'cinematics built:',
-                [ageo(a) for a in win().screen.areas],
+                [ageo(a) for a in areas()],
             )
 
-            win().workspace = bpy.data.workspaces.get('Animation')
+            ws = bpy.data.workspaces.get('Animation')
+
+            if ws is None:
+                raise RuntimeError('Animation workspace not found')
+
+            win().workspace = ws
 
         elif n == 7:
             # Settle and verify both workspace screens before saving.
-            for w in bpy.data.workspaces:
-                win().workspace = w
+            for workspace in bpy.data.workspaces:
+                win().workspace = workspace
+
+                log_windows('verify ' + workspace.name)
 
                 log(
                     'verify',
-                    w.name,
-                    [a.type for a in win().screen.areas],
+                    workspace.name,
+                    [a.type for a in areas()],
                 )
 
             win().workspace = bpy.data.workspaces.get('Animation')
 
         elif n == 8:
             # Validate the required add-on before writing preferences/homefile.
-            # Never persist a workspace setup with the fork Save UI missing.
             import fork_ui_addon
 
             fork_ui_addon._STATE['dirty'] = False
@@ -422,7 +550,7 @@ def timer_tick():
 
             save_outputs()
 
-            # This is the final successful build state.
+            # Write ready only after all output files have been written.
             open(STATE, 'w').write('ready')
             log('saved; state=ready; Blender will quit shortly')
 
@@ -466,41 +594,66 @@ def timer_tick():
 
     PHASE['n'] = n + 1
 
-    # After writing ready, wait 1.5 seconds before the quit phase.
     if n == 8:
         return 1.5
 
     return 0.45
 
 
-def startup_tick():
+def addon_install_tick():
     """
-    Wait for Blender's GUI window and screen before running any setup.
+    Install/enable the addon in its own timer callback.
 
-    This timer is registered immediately, but does not access screen areas
-    or invoke the build until a usable GUI window exists.
+    Do not access screen areas or start workspace construction in this tick.
     """
-    if BOOT['started'] is None:
-        BOOT['started'] = time.monotonic()
-        log('waiting for GUI window and screen')
-
-    BOOT['attempts'] += 1
+    log_windows('before addon installation')
 
     try:
-        wm = bpy.context.window_manager
-        windows = list(wm.windows) if wm is not None else []
+        install_addon()
 
-        if windows and windows[0].screen is not None:
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+
+        log('addon installation tick failed:', e)
+        open(STATE, 'w').write('error:addon_install')
+        return None
+
+    ADDON_WAIT['started'] = time.monotonic()
+    ADDON_WAIT['attempts'] = 0
+
+    log('addon installation tick complete; waiting for screen recovery')
+
+    bpy.app.timers.register(
+        addon_screen_wait_tick,
+        first_interval=ADDON_POLL_INTERVAL,
+    )
+
+    return None
+
+
+def addon_screen_wait_tick():
+    """
+    Wait for a usable window/screen after addon enable.
+
+    Re-enumerate windows and inspect their screens on every poll.
+    """
+    ADDON_WAIT['attempts'] += 1
+    log_windows('after addon enable poll ' + str(ADDON_WAIT['attempts']))
+
+    try:
+        # win() resolves from the current window manager every time.
+        window = win()
+
+        if window.screen is not None:
             log(
-                'GUI ready after',
-                BOOT['attempts'],
-                'polls; window=',
-                windows[0],
-                'screen=',
-                windows[0].screen,
+                'screen recovered after addon enable:',
+                window.screen.name,
+                'polls=',
+                ADDON_WAIT['attempts'],
             )
 
-            # Setup and the entire build begin only after the GUI is ready.
+            # Only now begin workspace setup.
             script_setup()
 
             PHASE['n'] = 1
@@ -511,14 +664,67 @@ def startup_tick():
                 first_interval=1.2,
             )
 
-            log('build timer registered')
+            log('workspace build timer registered')
             return None
 
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        log('screen not ready after addon enable:', e)
 
-        log('GUI readiness poll failed:', e)
+    elapsed = time.monotonic() - ADDON_WAIT['started']
+
+    if elapsed >= ADDON_TIMEOUT:
+        log(
+            'ERROR: no usable window/screen after addon enable within',
+            ADDON_TIMEOUT,
+            'seconds; attempts=',
+            ADDON_WAIT['attempts'],
+        )
+
+        open(STATE, 'w').write('error:addon_screen_timeout')
+        return None
+
+    return ADDON_POLL_INTERVAL
+
+
+def startup_tick():
+    """
+    Initial GUI readiness poll.
+
+    No addon installation or workspace setup happens until a GUI window
+    with a non-None screen is available.
+    """
+    if BOOT['started'] is None:
+        BOOT['started'] = time.monotonic()
+        log('waiting for GUI window and screen')
+
+    BOOT['attempts'] += 1
+
+    log_windows('initial GUI poll ' + str(BOOT['attempts']))
+
+    try:
+        window = win()
+
+        if window.screen is not None:
+            log(
+                'initial GUI ready:',
+                window.screen.name,
+                'polls=',
+                BOOT['attempts'],
+            )
+
+            # Addon installation runs in a separate timer callback.
+            open(STATE, 'w').write('installing_addon')
+
+            bpy.app.timers.register(
+                addon_install_tick,
+                first_interval=0.1,
+            )
+
+            log('addon installation timer registered')
+            return None
+
+    except Exception as e:
+        log('initial GUI not ready:', e)
 
     elapsed = time.monotonic() - BOOT['started']
 
@@ -536,8 +742,8 @@ def startup_tick():
     return BOOT_POLL_INTERVAL
 
 
-# Do not call script_setup() here.
-# The first timer waits for a valid GUI window and screen.
+# Module body only initializes state and registers the first timer.
+# All GUI-dependent work is deferred.
 open(STATE, 'w').write('waiting_for_gui')
 
 bpy.app.timers.register(
