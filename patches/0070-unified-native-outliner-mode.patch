@@ -1,0 +1,463 @@
+From: GPT code review
+Subject: [PATCH 0070] Add unified native Outliner display mode
+
+Add a native Outliner mode combining the View Layer collection and object hierarchy with Video Sequencer strips.
+
+Reuse the existing Sequencer duplicate-strip grouping algorithm and enable object, bone and sequence selection synchronization, filtering, and corresponding Outliner UI controls.
+
+diff --git a/scripts/startup/bl_ui/space_outliner.py b/scripts/startup/bl_ui/space_outliner.py
+index ce27087..b9c663c 100644
+--- a/scripts/startup/bl_ui/space_outliner.py
++++ b/scripts/startup/bl_ui/space_outliner.py
+@@ -44,12 +44,12 @@ class OUTLINER_HT_header(Header):
+ 
+         layout.separator_spacer()
+ 
+-        if display_mode == 'SEQUENCE':
++        if display_mode in {'SEQUENCE', 'UNIFIED'}:
+             row = layout.row(align=True)
+             row.prop(space, "use_sync_select", icon='UV_SYNC_SELECT', text="")
+ 
+         row = layout.row(align=True)
+-        if display_mode in {'SCENES', 'VIEW_LAYER', 'LIBRARY_OVERRIDES'}:
++        if display_mode in {'SCENES', 'VIEW_LAYER', 'UNIFIED', 'LIBRARY_OVERRIDES'}:
+             row.popover(
+                 panel="OUTLINER_PT_filter",
+                 text="",
+@@ -62,7 +62,7 @@ class OUTLINER_HT_header(Header):
+             sub.active = space.use_filter_id_type
+             sub.prop(space, "filter_id_type", text="", icon_only=True)
+ 
+-        if display_mode == 'VIEW_LAYER':
++        if display_mode in {'VIEW_LAYER', 'UNIFIED'}:
+             layout.operator("outliner.collection_new", text="", icon='COLLECTION_NEW').nested = True
+ 
+         elif display_mode == 'ORPHAN_DATA':
+@@ -123,7 +123,7 @@ class OUTLINER_MT_context_menu(Menu):
+ 
+         layout = self.layout
+ 
+-        if space.display_mode == 'VIEW_LAYER':
++        if space.display_mode in {'VIEW_LAYER', 'UNIFIED'}:
+             OUTLINER_MT_collection_new.draw_without_context_menu(context, layout)
+             layout.separator()
+ 
+@@ -243,7 +243,7 @@ class OUTLINER_MT_collection(Menu):
+ 
+         layout.operator("outliner.collection_instance", text="Instance to Scene")
+ 
+-        if space.display_mode != 'VIEW_LAYER':
++        if space.display_mode not in {'VIEW_LAYER', 'UNIFIED'}:
+             layout.operator("outliner.collection_link", text="Link to Scene")
+         layout.operator("outliner.id_operation", text="Unlink").type = 'UNLINK'
+ 
+@@ -251,7 +251,7 @@ class OUTLINER_MT_collection(Menu):
+ 
+         layout.menu("OUTLINER_MT_collection_visibility")
+ 
+-        if space.display_mode == 'VIEW_LAYER':
++        if space.display_mode in {'VIEW_LAYER', 'UNIFIED'}:
+             layout.separator()
+             layout.menu("OUTLINER_MT_collection_view_layer", icon='RENDERLAYERS')
+ 
+@@ -310,7 +310,7 @@ class OUTLINER_MT_object(Menu):
+ 
+         layout.separator()
+ 
+-        if not (space.display_mode == 'VIEW_LAYER' and not space.use_filter_collection):
++        if not (space.display_mode in {'VIEW_LAYER', 'UNIFIED'} and not space.use_filter_collection):
+             layout.operator("outliner.id_operation", text="Unlink").type = 'UNLINK'
+             layout.separator()
+ 
+@@ -391,7 +391,7 @@ class OUTLINER_PT_filter(Panel):
+         space = context.space_data
+         display_mode = space.display_mode
+ 
+-        if display_mode == 'VIEW_LAYER':
++        if display_mode in {'VIEW_LAYER', 'UNIFIED'}:
+             layout.label(text="Restriction Toggles")
+             row = layout.row(align=True)
+             row.prop(space, "show_restrict_column_enable", text="")
+@@ -439,7 +439,7 @@ class OUTLINER_PT_filter(Panel):
+             row.label(icon='LIBRARY_DATA_OVERRIDE')
+             row.prop(space, "use_filter_lib_override_system", text="System Overrides")
+ 
+-        if display_mode != 'VIEW_LAYER':
++        if display_mode not in {'VIEW_LAYER', 'UNIFIED'}:
+             return
+ 
+         layout.separator()
+diff --git a/source/blender/editors/space_outliner/outliner_intern.hh b/source/blender/editors/space_outliner/outliner_intern.hh
+index 6242959..7abdc85 100644
+--- a/source/blender/editors/space_outliner/outliner_intern.hh
++++ b/source/blender/editors/space_outliner/outliner_intern.hh
+@@ -211,7 +211,7 @@ enum eOLSetState {
+ /* The outliner display modes that support the filter system.
+  * NOTE: keep it synced with `space_outliner.py`. */
+ #define SUPPORT_FILTER_OUTLINER(space_outliner_) \
+-  (ELEM((space_outliner_)->outlinevis, SO_VIEW_LAYER, SO_OVERRIDES_LIBRARY))
++  (ELEM((space_outliner_)->outlinevis, SO_VIEW_LAYER, SO_UNIFIED, SO_OVERRIDES_LIBRARY))
+ 
+ /* Outliner Searching --
+  *
+diff --git a/source/blender/editors/space_outliner/outliner_sync.cc b/source/blender/editors/space_outliner/outliner_sync.cc
+index 709a895..28fef3a 100644
+--- a/source/blender/editors/space_outliner/outliner_sync.cc
++++ b/source/blender/editors/space_outliner/outliner_sync.cc
+@@ -126,11 +126,12 @@ static void outliner_sync_select_from_outliner_set_types(bContext *C,
+   outliner_viewcontext_init(C, &tvc);
+ 
+   const bool sequence_view = space_outliner->outlinevis == SO_SEQUENCE;
++  const bool unified_view = space_outliner->outlinevis == SO_UNIFIED;
+ 
+   sync_types->object = !sequence_view;
+   sync_types->edit_bone = !sequence_view && (tvc.ob_edit && tvc.ob_edit->type == OB_ARMATURE);
+   sync_types->pose_bone = !sequence_view && (tvc.ob_pose && tvc.ob_pose->mode == OB_MODE_POSE);
+-  sync_types->sequence = sequence_view;
++  sync_types->sequence = sequence_view || unified_view;
+ }
+ 
+ /**
+@@ -146,6 +147,7 @@ static bool outliner_sync_select_to_outliner_set_types(const bContext *C,
+   outliner_viewcontext_init(C, &tvc);
+ 
+   const bool sequence_view = space_outliner->outlinevis == SO_SEQUENCE;
++  const bool unified_view = space_outliner->outlinevis == SO_UNIFIED;
+ 
+   sync_types->object = !sequence_view &&
+                        (space_outliner->sync_select_dirty & WM_OUTLINER_SYNC_SELECT_FROM_OBJECT);
+@@ -155,8 +157,9 @@ static bool outliner_sync_select_to_outliner_set_types(const bContext *C,
+   sync_types->pose_bone = !sequence_view && (tvc.ob_pose && tvc.ob_pose->mode == OB_MODE_POSE) &&
+                           (space_outliner->sync_select_dirty &
+                            WM_OUTLINER_SYNC_SELECT_FROM_POSE_BONE);
+-  sync_types->sequence = sequence_view && (space_outliner->sync_select_dirty &
+-                                           WM_OUTLINER_SYNC_SELECT_FROM_SEQUENCE);
++  sync_types->sequence = (sequence_view || unified_view) &&
++                         (space_outliner->sync_select_dirty &
++                          WM_OUTLINER_SYNC_SELECT_FROM_SEQUENCE);
+ 
+   return sync_types->object || sync_types->edit_bone || sync_types->pose_bone ||
+          sync_types->sequence;
+@@ -387,10 +390,10 @@ void ED_outliner_select_sync_from_outliner(bContext *C, SpaceOutliner *space_out
+     DEG_id_tag_update(&scene->id, ID_RECALC_SELECT);
+     WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+   }
+-  else if (sync_types.edit_bone) {
++  if (sync_types.edit_bone) {
+     space_outliner->sync_select_dirty &= ~WM_OUTLINER_SYNC_SELECT_FROM_EDIT_BONE;
+   }
+-  else if (sync_types.pose_bone) {
++  if (sync_types.pose_bone) {
+     space_outliner->sync_select_dirty &= ~WM_OUTLINER_SYNC_SELECT_FROM_POSE_BONE;
+   }
+   if (sync_types.sequence) {
+diff --git a/source/blender/editors/space_outliner/tree/tree_display.cc b/source/blender/editors/space_outliner/tree/tree_display.cc
+index 4d33416..4d83e30 100644
+--- a/source/blender/editors/space_outliner/tree/tree_display.cc
++++ b/source/blender/editors/space_outliner/tree/tree_display.cc
+@@ -41,6 +41,8 @@ std::unique_ptr<AbstractTreeDisplay> AbstractTreeDisplay::create_from_display_mo
+       break;
+     case SO_VIEW_LAYER:
+       return std::make_unique<TreeDisplayViewLayer>(space_outliner);
++    case SO_UNIFIED:
++      return std::make_unique<TreeDisplayUnified>(space_outliner);
+   }
+ 
+   BLI_assert_unreachable();
+diff --git a/source/blender/editors/space_outliner/tree/tree_display.hh b/source/blender/editors/space_outliner/tree/tree_display.hh
+index 042bee6..fc63f13 100644
+--- a/source/blender/editors/space_outliner/tree/tree_display.hh
++++ b/source/blender/editors/space_outliner/tree/tree_display.hh
+@@ -143,7 +143,7 @@ class AbstractTreeDisplay {
+ /**
+  * \brief Tree-Display for the View Layer display mode.
+  */
+-class TreeDisplayViewLayer final : public AbstractTreeDisplay {
++class TreeDisplayViewLayer : public AbstractTreeDisplay {
+   Scene *scene_ = nullptr;
+   ViewLayer *view_layer_ = nullptr;
+   bool show_objects_ = true;
+@@ -162,6 +162,18 @@ class TreeDisplayViewLayer final : public AbstractTreeDisplay {
+   void add_layer_collection_objects_children(TreeElement &);
+ };
+ 
++/* -------------------------------------------------------------------- */
++/* Unified Tree-Display */
++/**
++ * Tree-Display combining the View Layer hierarchy with Video Sequencer strips.
++ */
++class TreeDisplayUnified final : public TreeDisplayViewLayer {
++ public:
++  TreeDisplayUnified(SpaceOutliner &space_outliner);
++
++  ListBase build_tree(const TreeSourceData &source_data) override;
++};
++
+ /* -------------------------------------------------------------------- */
+ /* Library Tree-Display */
+ 
+diff --git a/source/blender/editors/space_outliner/tree/tree_display_sequencer.cc b/source/blender/editors/space_outliner/tree/tree_display_sequencer.cc
+index 712ffb1..8def380 100644
+--- a/source/blender/editors/space_outliner/tree/tree_display_sequencer.cc
++++ b/source/blender/editors/space_outliner/tree/tree_display_sequencer.cc
+@@ -29,38 +29,21 @@ TreeDisplaySequencer::TreeDisplaySequencer(SpaceOutliner &space_outliner)
+ {
+ }
+ 
+-ListBase TreeDisplaySequencer::build_tree(const TreeSourceData &source_data)
+-{
+-  ListBase tree = {nullptr};
+-
+-  Editing *ed = SEQ_editing_get(source_data.scene);
+-  if (ed == nullptr) {
+-    return tree;
+-  }
+-
+-  for (Sequence *seq : List<Sequence>(ed->seqbasep)) {
+-    SequenceAddOp op = need_add_seq_dup(seq);
+-    if (op == SEQUENCE_DUPLICATE_NONE) {
+-      add_element(&tree, nullptr, seq, nullptr, TSE_SEQUENCE, 0);
+-    }
+-    else if (op == SEQUENCE_DUPLICATE_ADD) {
+-      TreeElement *te = add_element(&tree, nullptr, seq, nullptr, TSE_SEQUENCE_DUP, 0);
+-      add_seq_dup(seq, te, 0);
+-    }
+-  }
+-
+-  return tree;
+-}
+-
+-SequenceAddOp TreeDisplaySequencer::need_add_seq_dup(Sequence *seq) const
++/*
++ * Shared duplicate-strip detection.
++ *
++ * Preserve the existing Sequencer display's duplicate grouping
++ * behavior so Unified mode does not implement a second algorithm.
++ */
++static SequenceAddOp sequence_need_add_dup(Sequence *seq)
+ {
+   if ((!seq->strip) || (!seq->strip->stripdata)) {
+     return SEQUENCE_DUPLICATE_NONE;
+   }
+ 
+   /*
+-   * First check backward, if we found a duplicate
+-   * sequence before this, don't need it, just return.
++   * First check backward. If an earlier strip references the same
++   * source file, this strip is already represented.
+    */
+   Sequence *p = seq->prev;
+   while (p) {
+@@ -69,12 +52,18 @@ SequenceAddOp TreeDisplaySequencer::need_add_seq_dup(Sequence *seq) const
+       continue;
+     }
+ 
+-    if (STREQ(p->strip->stripdata->filename, seq->strip->stripdata->filename)) {
++    if (STREQ(p->strip->stripdata->filename,
++              seq->strip->stripdata->filename))
++    {
+       return SEQUENCE_DUPLICATE_NOOP;
+     }
++
+     p = p->prev;
+   }
+ 
++  /*
++   * Check forward for later duplicates.
++   */
+   p = seq->next;
+   while (p) {
+     if ((!p->strip) || (!p->strip->stripdata)) {
+@@ -82,29 +71,159 @@ SequenceAddOp TreeDisplaySequencer::need_add_seq_dup(Sequence *seq) const
+       continue;
+     }
+ 
+-    if (STREQ(p->strip->stripdata->filename, seq->strip->stripdata->filename)) {
++    if (STREQ(p->strip->stripdata->filename,
++              seq->strip->stripdata->filename))
++    {
+       return SEQUENCE_DUPLICATE_ADD;
+     }
++
+     p = p->next;
+   }
+ 
+   return SEQUENCE_DUPLICATE_NONE;
+ }
+ 
+-void TreeDisplaySequencer::add_seq_dup(Sequence *seq, TreeElement *te, short index)
++/*
++ * Shared duplicate-strip insertion.
++ */
++static void sequence_add_dup(
++    AbstractTreeDisplay &display,
++    Sequence *seq,
++    TreeElement *te,
++    short index)
+ {
+   Sequence *p = seq;
++
+   while (p) {
+-    if ((!p->strip) || (!p->strip->stripdata) || (p->strip->stripdata->filename[0] == '\0')) {
++    if ((!p->strip) || (!p->strip->stripdata) ||
++        (p->strip->stripdata->filename[0] == '\0'))
++    {
+       p = p->next;
+       continue;
+     }
+ 
+-    if (STREQ(p->strip->stripdata->filename, seq->strip->stripdata->filename)) {
+-      add_element(&te->subtree, nullptr, (void *)p, te, TSE_SEQUENCE, index);
++    if (STREQ(p->strip->stripdata->filename,
++              seq->strip->stripdata->filename))
++    {
++      display.add_element(
++          &te->subtree,
++          nullptr,
++          (void *)p,
++          te,
++          TSE_SEQUENCE,
++          index);
+     }
++
+     p = p->next;
+   }
+ }
+ 
++ListBase TreeDisplaySequencer::build_tree(
++    const TreeSourceData &source_data)
++{
++  ListBase tree = {nullptr};
++
++  Editing *ed = SEQ_editing_get(source_data.scene);
++  if (ed == nullptr) {
++    return tree;
++  }
++
++  for (Sequence *seq : List<Sequence>(ed->seqbasep)) {
++    SequenceAddOp op = need_add_seq_dup(seq);
++    if (op == SEQUENCE_DUPLICATE_NONE) {
++      add_element(&tree, nullptr, seq, nullptr, TSE_SEQUENCE, 0);
++    }
++    else if (op == SEQUENCE_DUPLICATE_ADD) {
++      TreeElement *te = add_element(&tree, nullptr, seq, nullptr, TSE_SEQUENCE_DUP, 0);
++      add_seq_dup(seq, te, 0);
++    }
++  }
++
++  return tree;
++}
++
++SequenceAddOp TreeDisplaySequencer::need_add_seq_dup(
++    Sequence *seq) const
++{
++  return sequence_need_add_dup(seq);
++}
++
++void TreeDisplaySequencer::add_seq_dup(
++    Sequence *seq, TreeElement *te, short index)
++{
++  sequence_add_dup(*this, seq, te, index);
++}
++
++/* -------------------------------------------------------------------- */
++/* Unified Tree-Display */
++
++TreeDisplayUnified::TreeDisplayUnified(
++    SpaceOutliner &space_outliner)
++    : TreeDisplayViewLayer(space_outliner)
++{
++}
++
++ListBase TreeDisplayUnified::build_tree(
++    const TreeSourceData &source_data)
++{
++  /*
++   * First construct the complete View Layer hierarchy.
++   */
++  ListBase tree = TreeDisplayViewLayer::build_tree(source_data);
++
++  /*
++   * Add a separate Sequence branch.
++   */
++  Editing *ed = SEQ_editing_get(source_data.scene);
++
++  if (ed == nullptr) {
++    return tree;
++  }
++
++  TreeElement *sequence_root = add_element(
++      &tree,
++      nullptr,
++      const_cast<char *>("Sequence"),
++      nullptr,
++      TSE_GENERIC_LABEL,
++      0,
++      false);
++
++  /*
++   * The Sequence branch should be expanded by default.
++   */
++  TREESTORE(sequence_root)->flag &= ~TSE_CLOSED;
++
++  /*
++   * Use exactly the same duplicate-strip grouping algorithm as
++   * the normal Video Sequencer Outliner display.
++   */
++  for (Sequence *seq : List<Sequence>(ed->seqbasep)) {
++    SequenceAddOp op = sequence_need_add_dup(seq);
++
++    if (op == SEQUENCE_DUPLICATE_NONE) {
++      add_element(
++          &sequence_root->subtree,
++          nullptr,
++          seq,
++          sequence_root,
++          TSE_SEQUENCE,
++          0);
++    }
++    else if (op == SEQUENCE_DUPLICATE_ADD) {
++      TreeElement *te = add_element(
++          &sequence_root->subtree,
++          nullptr,
++          seq,
++          sequence_root,
++          TSE_SEQUENCE_DUP,
++          0);
++
++      sequence_add_dup(*this, seq, te, 0);
++    }
++  }
++
++  return tree;
++}
++
+ }  // namespace blender::ed::outliner
+diff --git a/source/blender/makesdna/DNA_space_types.h b/source/blender/makesdna/DNA_space_types.h
+index 3f87e50..d96c1e9 100644
+--- a/source/blender/makesdna/DNA_space_types.h
++++ b/source/blender/makesdna/DNA_space_types.h
+@@ -424,6 +424,7 @@ typedef enum eSpaceOutliner_Mode {
+   SO_ID_ORPHANS = 14,
+   SO_VIEW_LAYER = 15,
+   SO_OVERRIDES_LIBRARY = 16,
++  SO_UNIFIED = 17,
+ } eSpaceOutliner_Mode;
+ 
+ /** #SpaceOutliner.outlinevis */
+diff --git a/source/blender/makesrna/intern/rna_space.cc b/source/blender/makesrna/intern/rna_space.cc
+index 767fbf7..613116e 100644
+--- a/source/blender/makesrna/intern/rna_space.cc
++++ b/source/blender/makesrna/intern/rna_space.cc
+@@ -3865,6 +3865,11 @@ static void rna_def_space_outliner(BlenderRNA *brna)
+        ICON_RENDER_RESULT,
+        "View Layer",
+        "Display collections and objects in the view layer"},
++      {SO_UNIFIED,
++       "UNIFIED",
++       ICON_SEQUENCE,
++       "Unified",
++       "Display collections, objects and video sequence strips together"},
+       {SO_SEQUENCE,
+        "SEQUENCE",
+        ICON_SEQUENCE,
