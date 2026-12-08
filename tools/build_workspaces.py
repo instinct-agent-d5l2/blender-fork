@@ -1,7 +1,9 @@
 import bpy
 import os
+import sys
 import time
 import shutil
+import importlib
 
 # Paths are relative to this script's repository.
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -12,39 +14,27 @@ STARTUP_BLEND = os.path.join(ASSET_DIR, 'startup.blend')
 
 LOG = open('/tmp/fork/build.log2', 'w', buffering=1)
 
+STATE = '/tmp/fork/state.txt'
+CMD = '/tmp/fork/cmd.txt'
 
-def log(*a):
-    msg = ' '.join(str(x) for x in a)
+LEFT_SPLIT_FACTOR = 0.24
+
+POLL_INTERVAL = 0.5
+GUI_TIMEOUT = 60.0
+
+PHASE = {'name': 'initial_gui'}
+WAIT = {'started': None, 'attempts': 0}
+B = {}
+
+
+def log(*args):
+    msg = ' '.join(str(x) for x in args)
     LOG.write(msg + '\n')
     print('FORKBUILD:', msg, flush=True)
 
 
-STATE = '/tmp/fork/state.txt'
-CMD = '/tmp/fork/cmd.txt'
-
-PHASE = {'n': 0}
-BOOT = {
-    'started': None,
-    'attempts': 0,
-}
-ADDON_WAIT = {
-    'started': None,
-    'attempts': 0,
-}
-
-B = {}
-
-LEFT_SPLIT_FACTOR = 0.24
-
-BOOT_POLL_INTERVAL = 0.5
-BOOT_TIMEOUT = 60.0
-
-ADDON_POLL_INTERVAL = 0.5
-ADDON_TIMEOUT = 30.0
-
-
 def log_windows(step):
-    """Log every current window and its screen, without retaining either."""
+    """Log all current windows and their workspace/screen state."""
     try:
         wm = bpy.context.window_manager
         windows = list(wm.windows) if wm is not None else []
@@ -55,8 +45,18 @@ def log_windows(step):
 
         for i, window in enumerate(windows):
             try:
+                workspace = window.workspace
+                workspace_name = (
+                    workspace.name if workspace is not None else '<None>'
+                )
+            except Exception as e:
+                workspace_name = '<error: ' + str(e) + '>'
+
+            try:
                 screen = window.screen
-                screen_name = screen.name if screen is not None else '<None>'
+                screen_name = (
+                    screen.name if screen is not None else '<None>'
+                )
             except Exception as e:
                 screen_name = '<error: ' + str(e) + '>'
 
@@ -64,6 +64,8 @@ def log_windows(step):
                 step,
                 'window',
                 i,
+                'workspace=',
+                workspace_name,
                 'screen=',
                 screen_name,
             )
@@ -72,18 +74,37 @@ def log_windows(step):
         log(step, 'window enumeration failed:', e)
 
 
-def win():
+def windows_ready():
     """
-    Resolve a usable window afresh on every call.
-
-    Prefer the current context window when it belongs to the current window
-    manager and has a screen. Otherwise use the first current window with
-    a non-None screen. Never retain a window between calls.
+    Require every current window to have both a workspace and a screen.
+    No window or screen is retained between timer callbacks.
     """
     wm = bpy.context.window_manager
 
     if wm is None:
-        raise RuntimeError('Window manager is not available')
+        return False
+
+    windows = list(wm.windows)
+
+    if not windows:
+        return False
+
+    for window in windows:
+        try:
+            if window.workspace is None or window.screen is None:
+                return False
+        except Exception:
+            return False
+
+    return True
+
+
+def win():
+    """Resolve a currently valid GUI window afresh on every call."""
+    wm = bpy.context.window_manager
+
+    if wm is None:
+        raise RuntimeError('Window manager is unavailable')
 
     windows = list(wm.windows)
 
@@ -95,15 +116,17 @@ def win():
     if context_window is not None:
         for window in windows:
             if window == context_window:
-                if window.screen is not None:
+                if window.workspace is not None and window.screen is not None:
                     return window
                 break
 
     for window in windows:
-        if window.screen is not None:
+        if window.workspace is not None and window.screen is not None:
             return window
 
-    raise RuntimeError('No Blender GUI window currently has a screen')
+    raise RuntimeError(
+        'No Blender GUI window currently has both workspace and screen'
+    )
 
 
 def areas():
@@ -120,11 +143,16 @@ def wregion(area):
     return next(r for r in area.regions if r.type == 'WINDOW')
 
 
-def ageo(a):
-    return (a.type, a.x, a.y, a.width, a.height)
+def ageo(area):
+    return (
+        area.type,
+        area.x,
+        area.y,
+        area.width,
+        area.height,
+    )
 
 
-# --- Script-context only: redraw_timer pumps events. ---
 def redraw(n=2):
     for _ in range(n):
         try:
@@ -173,9 +201,9 @@ def split_area(area, direction, factor, flush=True):
             factor=factor,
         )
 
-    # Re-resolve the window and screen after the operator.
-    after_areas = areas()
-    new = [a for a in after_areas if a not in before]
+    # Re-resolve after the operator.
+    after = areas()
+    new_areas = [candidate for candidate in after if candidate not in before]
 
     if flush:
         redraw()
@@ -185,12 +213,12 @@ def split_area(area, direction, factor, flush=True):
         direction,
         factor,
         'new',
-        len(new),
+        len(new_areas),
         'on',
         win().workspace.name,
     )
 
-    return new[0] if new else None
+    return new_areas[0] if new_areas else None
 
 
 def close_area(area):
@@ -209,59 +237,78 @@ def close_area(area):
         bpy.ops.screen.area_close()
 
 
-def install_addon():
-    try:
-        bpy.ops.preferences.addon_install(
-            filepath='/tmp/fork/fork_ui_addon.py',
-            overwrite=True,
-        )
-        bpy.ops.preferences.addon_enable(module='fork_ui_addon')
-        log('addon enabled')
+def register_addon_directly():
+    """
+    Import and register the addon without Blender preferences operators.
 
-    except Exception as e:
-        log('addon install/enable failed:', e)
+    This registers it in the current Blender process only. It does not
+    persist addon enablement into user preferences or startup.blend.
+    """
+    addon_dir = '/tmp/fork'
+
+    if addon_dir not in sys.path:
+        sys.path.insert(0, addon_dir)
+
+    importlib.invalidate_caches()
+
+    if 'fork_ui_addon' in sys.modules:
+        addon = importlib.reload(sys.modules['fork_ui_addon'])
+    else:
+        addon = importlib.import_module('fork_ui_addon')
+
+    register_fn = getattr(addon, 'register', None)
+
+    if not callable(register_fn):
         raise RuntimeError(
-            'Required fork UI add-on could not be installed and enabled'
-        ) from e
+            'fork_ui_addon.py does not expose a callable register()'
+        )
+
+    register_fn()
+
+    log('addon registered directly; preferences enablement unchanged')
+
+    return addon
 
 
 def collapse(flush=True):
-    ars = areas()
+    current_areas = areas()
 
-    # Keep TOPBAR (the fork SAVE button draws there) and STATUSBAR.
     chrome = [
-        a for a in ars
-        if a.type in ('TOPBAR', 'STATUSBAR')
+        area for area in current_areas
+        if area.type in ('TOPBAR', 'STATUSBAR')
     ]
 
-    rest = [a for a in ars if a not in chrome]
+    rest = [
+        area for area in current_areas
+        if area not in chrome
+    ]
 
     if not rest:
         raise RuntimeError('No main editor area available to collapse')
 
-    main = max(rest, key=lambda a: a.width * a.height)
+    main = max(rest, key=lambda area: area.width * area.height)
 
-    for a in rest:
-        if a is not main:
+    for area in rest:
+        if area is not main:
             try:
-                close_area(a)
+                close_area(area)
 
                 if flush:
                     redraw()
 
             except Exception as e:
-                log('close failed', e)
+                log('close failed:', e)
 
     main.type = 'VIEW_3D'
 
     if flush:
         redraw()
 
-    log('kept chrome:', [ageo(a) for a in chrome])
+    log('kept chrome:', [ageo(area) for area in chrome])
     return main
 
 
-def build_animation_scriptctx():
+def build_animation_layout():
     main = collapse(flush=True)
 
     bottom = split_area(main, 'HORIZONTAL', 0.24)
@@ -303,34 +350,10 @@ def build_animation_scriptctx():
     rcol.type = 'PROPERTIES'
     redraw()
 
-    log('animation built:', [ageo(a) for a in areas()])
+    log('animation built:', [ageo(area) for area in areas()])
 
 
-def script_setup():
-    # Addon installation is deliberately NOT performed here.
-    # It has its own timer callback and screen-recovery wait.
-    allws = list(bpy.data.workspaces)
-
-    if not allws:
-        raise RuntimeError('No workspaces exist')
-
-    ws_keep = next(
-        (w for w in allws if w.name == 'Layout'),
-        allws[0],
-    )
-
-    try:
-        bpy.data.batch_remove([
-            w for w in allws
-            if w is not ws_keep
-        ])
-
-    except Exception as e:
-        log('batch_remove failed:', e)
-
-    ws_keep.name = 'Animation'
-    build_animation_scriptctx()
-
+def duplicate_cinematics_workspace():
     window = win()
     screen = window.screen
 
@@ -339,40 +362,98 @@ def script_setup():
 
     before = set(bpy.data.workspaces)
 
+    current_areas = list(screen.areas)
+
+    if not current_areas:
+        raise RuntimeError('No area available for workspace duplication')
+
+    area = current_areas[0]
+
     with bpy.context.temp_override(
         window=window,
         screen=screen,
-        area=areas()[0],
-        region=wregion(areas()[0]),
+        area=area,
+        region=wregion(area),
     ):
         bpy.ops.workspace.duplicate()
 
-    copies = [
-        w for w in bpy.data.workspaces
-        if w not in before
+    created = [
+        workspace for workspace in bpy.data.workspaces
+        if workspace not in before
     ]
 
-    if not copies:
+    if not created:
         raise RuntimeError(
             'Workspace duplication produced no new workspace'
         )
 
-    copies[0].name = 'Cinematics'
+    created[0].name = 'Cinematics'
 
     log(
-        'workspaces:',
-        [w.name for w in bpy.data.workspaces],
-        'active:',
+        'duplicated workspace:',
+        created[0].name,
+        'current:',
         win().workspace.name,
     )
 
 
+def build_cinematics_layout():
+    main = collapse(flush=False)
+
+    bottom = split_area(
+        main,
+        'HORIZONTAL',
+        0.24,
+        flush=False,
+    )
+
+    if bottom is None:
+        raise RuntimeError('Could not create Cinematics bottom area')
+
+    if bottom.y > main.y:
+        main, bottom = bottom, main
+
+    bottom.type = 'SEQUENCE_EDITOR'
+
+    leftcol = split_area(
+        main,
+        'VERTICAL',
+        LEFT_SPLIT_FACTOR,
+        flush=False,
+    )
+
+    if leftcol is None:
+        raise RuntimeError('Could not create Cinematics Outliner area')
+
+    if leftcol.x > main.x:
+        main, leftcol = leftcol, main
+
+    leftcol.type = 'OUTLINER'
+    leftcol.spaces.active.display_mode = 'UNIFIED'
+
+    rcol = split_area(
+        main,
+        'VERTICAL',
+        0.76,
+        flush=False,
+    )
+
+    if rcol is None:
+        raise RuntimeError('Could not create Cinematics Properties area')
+
+    if rcol.x < main.x:
+        main, rcol = rcol, main
+
+    rcol.type = 'PROPERTIES'
+
+    log('cinematics built:', [ageo(area) for area in areas()])
+
+
 def save_outputs():
-    """Write the startup file and standalone workspace templates."""
+    """Write startup.blend, workspace templates, and CI artifact copies."""
     os.makedirs(TEMPLATE_DIR, exist_ok=True)
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
 
-    # Animation is active when this function is called.
     bpy.ops.wm.save_userpref()
     bpy.ops.wm.save_homefile(filepath=STARTUP_BLEND)
 
@@ -399,7 +480,6 @@ def save_outputs():
 
         log('wrote template:', template_path)
 
-    # Copy generated assets into out/ for the CI artifact.
     artifact_asset_dir = os.path.join(
         ARTIFACT_DIR,
         'fork-assets',
@@ -428,325 +508,338 @@ def save_outputs():
     log('all startup and workspace files saved')
 
 
-def timer_tick():
-    n = PHASE['n']
-    log_windows('build phase ' + str(n))
+def set_workspace_for_next_tick(workspace_name, next_phase):
+    """
+    Perform one workspace switch in this callback.
+
+    The next phase is not executed until a later callback has checked all
+    windows for valid workspace and screen pointers.
+    """
+    if not windows_ready():
+        raise RuntimeError(
+            'Refusing workspace switch: a window lacks workspace or screen'
+        )
+
+    workspace = bpy.data.workspaces.get(workspace_name)
+
+    if workspace is None:
+        raise RuntimeError('Workspace not found: ' + workspace_name)
+
+    window = win()
+
+    log_windows('before switching to ' + workspace_name)
+
+    window.workspace = workspace
+
+    PHASE['name'] = next_phase
+
+    log(
+        'requested workspace switch to',
+        workspace_name,
+        '; next phase:',
+        next_phase,
+    )
+
+    log_windows('immediately after switching to ' + workspace_name)
+
+
+def verify_after_switch(expected_workspace, next_phase):
+    """
+    Run in a separate timer callback after a workspace switch.
+    """
+    log_windows('verify switch to ' + expected_workspace)
+
+    if not windows_ready():
+        log('window invariant not ready after workspace switch')
+        return POLL_INTERVAL
+
+    window = win()
+
+    if window.workspace.name != expected_workspace:
+        log(
+            'active workspace not yet expected:',
+            window.workspace.name,
+            'expected:',
+            expected_workspace,
+        )
+        return POLL_INTERVAL
+
+    PHASE['name'] = next_phase
+    log('workspace switch verified:', expected_workspace)
+
+    return 0.1
+
+
+def fail_build(stage, error):
+    import traceback
+    traceback.print_exc()
+
+    log('FAILED:', stage, error)
 
     try:
-        if n == 1:
-            # Switch to Cinematics; event loop swaps screens between ticks.
-            ws = bpy.data.workspaces.get('Cinematics')
+        open(STATE, 'w').write('error:' + stage)
+    except Exception:
+        pass
 
-            if ws is None:
-                raise RuntimeError('Cinematics workspace not found')
+    return None
 
-            win().workspace = ws
-            log('tick1 set ws ->', win().workspace.name)
 
-        elif n == 2:
-            log(
-                'tick2 active:',
-                win().workspace.name,
-                [a.type for a in areas()],
+def build_tick():
+    stage = PHASE['name']
+    log_windows('build tick ' + stage)
+
+    try:
+        if not windows_ready():
+            log('waiting: a window lacks workspace or screen')
+            return POLL_INTERVAL
+
+        if stage == 'build_animation':
+            # This stage creates the Animation layout and duplicate workspace.
+            build_animation_layout()
+            PHASE['name'] = 'duplicate_cinematics'
+            return 0.5
+
+        elif stage == 'duplicate_cinematics':
+            duplicate_cinematics_workspace()
+            PHASE['name'] = 'switch_to_cinematics'
+            return 0.5
+
+        elif stage == 'switch_to_cinematics':
+            set_workspace_for_next_tick(
+                'Cinematics',
+                'verify_cinematics_switch',
+            )
+            return 0.5
+
+        elif stage == 'verify_cinematics_switch':
+            return verify_after_switch(
+                'Cinematics',
+                'build_cinematics',
             )
 
-            B['main'] = collapse(flush=False)
+        elif stage == 'build_cinematics':
+            build_cinematics_layout()
+            PHASE['name'] = 'switch_to_animation'
+            return 0.5
 
-        elif n == 3:
-            main = B['main']
+        elif stage == 'switch_to_animation':
+            set_workspace_for_next_tick(
+                'Animation',
+                'verify_animation_switch',
+            )
+            return 0.5
 
-            bottom = split_area(
-                main,
-                'HORIZONTAL',
-                0.24,
-                flush=False,
+        elif stage == 'verify_animation_switch':
+            return verify_after_switch(
+                'Animation',
+                'verify_all_workspaces',
             )
 
-            if bottom is None:
+        elif stage == 'verify_all_workspaces':
+            log_windows('final workspace verification')
+
+            if not windows_ready():
+                return POLL_INTERVAL
+
+            names = [
+                workspace.name
+                for workspace in bpy.data.workspaces
+            ]
+
+            if 'Animation' not in names or 'Cinematics' not in names:
                 raise RuntimeError(
-                    'Could not create Cinematics bottom area'
+                    'Expected Animation and Cinematics workspaces; found ' +
+                    repr(names)
                 )
 
-            B['main'] = main
-            B['bottom'] = bottom
+            # Keep Animation active for startup.blend.
+            # This switch is its own phase; saving happens in a later tick.
+            set_workspace_for_next_tick(
+                'Animation',
+                'verify_final_animation',
+            )
+            return 0.5
 
-        elif n == 4:
-            B['bottom'].type = 'SEQUENCE_EDITOR'
-
-            main = B['main']
-
-            leftcol = split_area(
-                main,
-                'VERTICAL',
-                LEFT_SPLIT_FACTOR,
-                flush=False,
+        elif stage == 'verify_final_animation':
+            return verify_after_switch(
+                'Animation',
+                'save',
             )
 
-            if leftcol is None:
-                raise RuntimeError(
-                    'Could not create Cinematics Outliner area'
-                )
+        elif stage == 'save':
+            log_windows('before save')
 
-            B['main'] = main
-            B['leftcol'] = leftcol
+            if not windows_ready():
+                return POLL_INTERVAL
 
-        elif n == 5:
-            B['leftcol'].type = 'OUTLINER'
-            B['leftcol'].spaces.active.display_mode = 'UNIFIED'
+            # The addon was directly registered in this process.
+            # No preference enablement is persisted by this script.
+            addon = sys.modules.get('fork_ui_addon')
 
-            main = B['main']
+            if addon is None:
+                raise RuntimeError('fork_ui_addon is not imported')
 
-            rcol = split_area(
-                main,
-                'VERTICAL',
-                0.76,
-                flush=False,
-            )
+            addon_state = getattr(addon, '_STATE', None)
 
-            if rcol is None:
-                raise RuntimeError(
-                    'Could not create Cinematics Properties area'
-                )
-
-            B['main'] = main
-            B['rcol'] = rcol
-
-        elif n == 6:
-            B['rcol'].type = 'PROPERTIES'
-
-            log(
-                'cinematics built:',
-                [ageo(a) for a in areas()],
-            )
-
-            ws = bpy.data.workspaces.get('Animation')
-
-            if ws is None:
-                raise RuntimeError('Animation workspace not found')
-
-            win().workspace = ws
-
-        elif n == 7:
-            # Settle and verify both workspace screens before saving.
-            for workspace in bpy.data.workspaces:
-                win().workspace = workspace
-
-                log_windows('verify ' + workspace.name)
-
-                log(
-                    'verify',
-                    workspace.name,
-                    [a.type for a in areas()],
-                )
-
-            win().workspace = bpy.data.workspaces.get('Animation')
-
-        elif n == 8:
-            # Validate the required add-on before writing preferences/homefile.
-            import fork_ui_addon
-
-            fork_ui_addon._STATE['dirty'] = False
-            fork_ui_addon._STATE['failed'] = False
+            if isinstance(addon_state, dict):
+                addon_state['dirty'] = False
+                addon_state['failed'] = False
 
             save_outputs()
 
-            # Write ready only after all output files have been written.
+            # State becomes ready only after every output was written.
             open(STATE, 'w').write('ready')
             log('saved; state=ready; Blender will quit shortly')
 
-        elif n == 9:
+            PHASE['name'] = 'quit'
+            return 1.5
+
+        elif stage == 'quit':
+            log_windows('before quit')
             log('quitting Blender after successful save')
             bpy.ops.wm.quit_blender()
             return None
 
         else:
-            # Retain the workspace watcher behavior while the build is active.
+            # Preserve the original workspace watcher behavior.
             if os.path.exists(CMD):
                 try:
                     cmd = open(CMD).read().strip()
                     os.remove(CMD)
-
                 except Exception:
                     cmd = ''
 
                 if cmd in ('cinematics', 'animation'):
-                    ws = bpy.data.workspaces.get(cmd.capitalize())
+                    # Route watcher requests through the same guarded,
+                    # one-switch-per-tick sequence.
+                    target = cmd.capitalize()
 
-                    if ws:
-                        win().workspace = ws
-
-                    log('watcher set ->', cmd)
-                    open(STATE, 'w').write(cmd + '_set')
+                    set_workspace_for_next_tick(
+                        target,
+                        'watcher_verify_' + target,
+                    )
+                    return 0.5
 
                 elif cmd == 'quit':
+                    log('watcher requested quit')
                     bpy.ops.wm.quit_blender()
                     return None
+
+            if stage.startswith('watcher_verify_'):
+                target = stage[len('watcher_verify_'):]
+                return verify_after_switch(target, 'watcher_idle')
 
             return 0.35
 
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-
-        log('tick', n, 'failed:', e)
-        open(STATE, 'w').write('error')
-        return None
-
-    PHASE['n'] = n + 1
-
-    if n == 8:
-        return 1.5
-
-    return 0.45
+        return fail_build(stage, e)
 
 
-def addon_install_tick():
-    """
-    Install/enable the addon in its own timer callback.
-
-    Do not access screen areas or start workspace construction in this tick.
-    """
-    log_windows('before addon installation')
+def addon_register_tick():
+    """Directly register the addon in its own timer callback."""
+    log_windows('before direct addon registration')
 
     try:
-        install_addon()
+        register_addon_directly()
 
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        return fail_build('addon_registration', e)
 
-        log('addon installation tick failed:', e)
-        open(STATE, 'w').write('error:addon_install')
-        return None
+    log_windows('after direct addon registration')
 
-    ADDON_WAIT['started'] = time.monotonic()
-    ADDON_WAIT['attempts'] = 0
+    # Registration is complete. Wait in later timer callbacks before
+    # starting any screen/workspace modifications.
+    WAIT['started'] = time.monotonic()
+    WAIT['attempts'] = 0
+    PHASE['name'] = 'wait_after_addon'
 
-    log('addon installation tick complete; waiting for screen recovery')
+    log('direct addon registration complete; waiting for window invariants')
 
     bpy.app.timers.register(
-        addon_screen_wait_tick,
-        first_interval=ADDON_POLL_INTERVAL,
+        post_addon_wait_tick,
+        first_interval=POLL_INTERVAL,
     )
 
     return None
 
 
-def addon_screen_wait_tick():
-    """
-    Wait for a usable window/screen after addon enable.
+def post_addon_wait_tick():
+    WAIT['attempts'] += 1
 
-    Re-enumerate windows and inspect their screens on every poll.
-    """
-    ADDON_WAIT['attempts'] += 1
-    log_windows('after addon enable poll ' + str(ADDON_WAIT['attempts']))
+    log_windows(
+        'post-addon wait poll ' + str(WAIT['attempts'])
+    )
 
-    try:
-        # win() resolves from the current window manager every time.
-        window = win()
-
-        if window.screen is not None:
-            log(
-                'screen recovered after addon enable:',
-                window.screen.name,
-                'polls=',
-                ADDON_WAIT['attempts'],
-            )
-
-            # Only now begin workspace setup.
-            script_setup()
-
-            PHASE['n'] = 1
-            open(STATE, 'w').write('building')
-
-            bpy.app.timers.register(
-                timer_tick,
-                first_interval=1.2,
-            )
-
-            log('workspace build timer registered')
-            return None
-
-    except Exception as e:
-        log('screen not ready after addon enable:', e)
-
-    elapsed = time.monotonic() - ADDON_WAIT['started']
-
-    if elapsed >= ADDON_TIMEOUT:
+    if windows_ready():
         log(
-            'ERROR: no usable window/screen after addon enable within',
-            ADDON_TIMEOUT,
-            'seconds; attempts=',
-            ADDON_WAIT['attempts'],
+            'all windows have workspace and screen after addon registration',
+            'polls=',
+            WAIT['attempts'],
         )
 
-        open(STATE, 'w').write('error:addon_screen_timeout')
+        PHASE['name'] = 'build_animation'
+
+        bpy.app.timers.register(
+            build_tick,
+            first_interval=0.5,
+        )
+
+        log('workspace build timer registered')
         return None
 
-    return ADDON_POLL_INTERVAL
+    elapsed = time.monotonic() - WAIT['started']
 
-
-def startup_tick():
-    """
-    Initial GUI readiness poll.
-
-    No addon installation or workspace setup happens until a GUI window
-    with a non-None screen is available.
-    """
-    if BOOT['started'] is None:
-        BOOT['started'] = time.monotonic()
-        log('waiting for GUI window and screen')
-
-    BOOT['attempts'] += 1
-
-    log_windows('initial GUI poll ' + str(BOOT['attempts']))
-
-    try:
-        window = win()
-
-        if window.screen is not None:
-            log(
-                'initial GUI ready:',
-                window.screen.name,
-                'polls=',
-                BOOT['attempts'],
-            )
-
-            # Addon installation runs in a separate timer callback.
-            open(STATE, 'w').write('installing_addon')
-
-            bpy.app.timers.register(
-                addon_install_tick,
-                first_interval=0.1,
-            )
-
-            log('addon installation timer registered')
-            return None
-
-    except Exception as e:
-        log('initial GUI not ready:', e)
-
-    elapsed = time.monotonic() - BOOT['started']
-
-    if elapsed >= BOOT_TIMEOUT:
+    if elapsed >= 30.0:
         log(
-            'ERROR: GUI window/screen did not become available within',
-            BOOT_TIMEOUT,
-            'seconds; attempts=',
-            BOOT['attempts'],
+            'ERROR: window workspace/screen invariant not restored within '
+            '30 seconds after addon registration',
+        )
+
+        open(STATE, 'w').write('error:addon_window_timeout')
+        return None
+
+    return POLL_INTERVAL
+
+
+def initial_gui_tick():
+    log_windows('initial GUI readiness poll')
+
+    if windows_ready():
+        log('initial GUI window/workspace/screen invariant is ready')
+
+        open(STATE, 'w').write('registering_addon')
+
+        # Registration is deliberately a distinct timer callback.
+        bpy.app.timers.register(
+            addon_register_tick,
+            first_interval=0.1,
+        )
+
+        log('direct addon registration timer registered')
+        return None
+
+    if WAIT['started'] is None:
+        WAIT['started'] = time.monotonic()
+
+    elapsed = time.monotonic() - WAIT['started']
+
+    if elapsed >= GUI_TIMEOUT:
+        log(
+            'ERROR: no valid GUI window/workspace/screen within',
+            GUI_TIMEOUT,
+            'seconds',
         )
 
         open(STATE, 'w').write('error:gui_timeout')
         return None
 
-    return BOOT_POLL_INTERVAL
+    return POLL_INTERVAL
 
 
-# Module body only initializes state and registers the first timer.
-# All GUI-dependent work is deferred.
+# Module body performs no GUI, workspace, screen, or addon operations.
 open(STATE, 'w').write('waiting_for_gui')
 
 bpy.app.timers.register(
-    startup_tick,
-    first_interval=BOOT_POLL_INTERVAL,
+    initial_gui_tick,
+    first_interval=POLL_INTERVAL,
 )
