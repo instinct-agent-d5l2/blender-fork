@@ -1,0 +1,67 @@
+name: Regenerate startup layout
+'on':
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run id holding the blender-fork-windows-portable artifact
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regen:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: blender-fork-windows-portable
+        path: dl
+        run-id: ${{ inputs.run_id }}
+        github-token: ${{ github.token }}
+    - name: Extract
+      shell: pwsh
+      run: |
+        Get-ChildItem dl -Recurse | Select-Object -First 5 | ForEach-Object FullName
+        Expand-Archive -Path (Get-ChildItem dl -Filter *.zip -Recurse | Select-Object -First 1).FullName -DestinationPath "$env:GITHUB_WORKSPACE\install"
+        $exe = Get-ChildItem "$env:GITHUB_WORKSPACE\install" -Filter blender.exe -Recurse | Select-Object -First 1
+        "BLENDER_DIR=$($exe.DirectoryName)" | Add-Content $env:GITHUB_ENV
+    - name: Software OpenGL (Mesa llvmpipe) for the GPU-less runner
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        gh release download --repo pal1000/mesa-dist-win --pattern '*release-msvc.7z' --dir mesa
+        7z x (Get-ChildItem mesa -Filter *.7z | Select-Object -First 1).FullName -omesa\x -y | Out-Null
+        Get-ChildItem mesa\x\x64 | Select-Object -ExpandProperty Name
+        Copy-Item mesa\x\x64\opengl32.dll,mesa\x\x64\libgallium_wgl.dll,mesa\x\x64\libglapi.dll $env:BLENDER_DIR -Force
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Run build_workspaces.py in a GUI session
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Force out, D:\tmp\fork | Out-Null
+        $env:GALLIUM_DRIVER = 'llvmpipe'
+        $env:MESA_GL_VERSION_OVERRIDE = '4.5'
+        $env:MESA_GLSL_VERSION_OVERRIDE = '450'
+        $p = Start-Process -FilePath "$env:BLENDER_DIR\blender.exe" -ArgumentList @('--python', "$env:GITHUB_WORKSPACE\tools\build_workspaces.py") -RedirectStandardOutput out\blender-out.txt -RedirectStandardError out\blender-err.txt -PassThru
+        Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);'
+        $state = ''
+        for ($i = 0; $i -lt 150; $i++) {
+          Start-Sleep -Seconds 2
+          [W.U]::SetCursorPos(900 - ($i % 5) * 50, 300) | Out-Null
+          if (Test-Path D:\tmp\fork\state.txt) { $state = (Get-Content D:\tmp\fork\state.txt -Raw).Trim() }
+          if ($state -eq 'ready' -or $state -eq 'error' -or $p.HasExited) { break }
+        }
+        Write-Host "state=$state exited=$($p.HasExited)"
+        Copy-Item D:\tmp\fork\*.* out\ -ErrorAction SilentlyContinue
+        if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+        Get-ChildItem -Recurse fork-assets | Select-Object FullName, Length
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: regen
+        path: |
+          out/
+          fork-assets/
+        retention-days: 7
