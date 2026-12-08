@@ -451,11 +451,10 @@ def build_cinematics_layout():
 
 def fix_animation_outliner():
     """
-    Repair the inherited Animation workspace's left Outliner.
+    Repair the inherited Animation layout in its own timer tick.
 
-    This function is called in its own timer tick while Animation is active.
-    It sets UNIFIED mode and moves the Outliner/viewport boundary to 24%
-    of the available screen width.
+    Sets the left Outliner to UNIFIED, widens it to approximately 24% of
+    the window width, and corrects the middle/right editor types.
     """
     window = win()
     screen = window.screen
@@ -470,7 +469,7 @@ def fix_animation_outliner():
         )
 
     before_geometry = [ageo(area) for area in screen.areas]
-    log('animation Outliner geometry before:', before_geometry)
+    log('animation areas before repair:', before_geometry)
 
     candidates = [
         area for area in screen.areas
@@ -500,7 +499,6 @@ def fix_animation_outliner():
 
     outliner.spaces.active.display_mode = 'UNIFIED'
 
-    # Determine the screen width from the rightmost area boundary.
     window_width = max(
         area.x + area.width for area in screen.areas
     )
@@ -544,30 +542,30 @@ def fix_animation_outliner():
     else:
         log('animation Outliner already at target width; no area_move needed')
 
-    # Re-resolve after area_move; Blender may replace area data.
+    # Re-resolve areas after area_move; Blender may update area geometry.
     window = win()
     screen = window.screen
 
-    after_geometry = [ageo(area) for area in screen.areas]
-    log('animation Outliner geometry after:', after_geometry)
+    geometry_after_width = [ageo(area) for area in screen.areas]
+    log('animation areas after Outliner width adjustment:', geometry_after_width)
 
-    updated = [
+    updated_outliners = [
         area for area in screen.areas
         if area.type == 'OUTLINER' and area.x == 0
     ]
 
-    if not updated:
+    if not updated_outliners:
         raise RuntimeError(
-            'Animation left OUTLINER was not present after area_move; areas=' +
-            repr(after_geometry)
+            'Animation left OUTLINER missing after area_move; areas=' +
+            repr(geometry_after_width)
         )
 
-    final_outliner = max(updated, key=lambda area: area.width)
+    final_outliner = max(updated_outliners, key=lambda area: area.width)
     final_mode = final_outliner.spaces.active.display_mode
     final_width = final_outliner.width
 
     log(
-        'animation Outliner final:',
+        'animation Outliner after width adjustment:',
         'x=', final_outliner.x,
         'width=', final_width,
         'target_width=', target_width,
@@ -585,6 +583,113 @@ def fix_animation_outliner():
             'Animation Outliner width did not reach target: actual=' +
             str(final_width) + ', target=' + str(target_width)
         )
+
+    # Correct the inherited middle/right editor types.
+    # These selection conditions match the reported Animation geometry.
+    middle_candidates = [
+        area for area in screen.areas
+        if area.type == 'PROPERTIES'
+        and area.x > 0
+        and area.width > 400
+    ]
+
+    if not middle_candidates:
+        raise RuntimeError(
+            'Animation middle PROPERTIES area (x > 0, width > 400) not found; '
+            'areas=' + repr([ageo(area) for area in screen.areas])
+        )
+
+    middle_area = max(middle_candidates, key=lambda area: area.width)
+
+    right_candidates = [
+        area for area in screen.areas
+        if area.type == 'VIEW_3D' and area.x >= 800
+    ]
+
+    if not right_candidates:
+        raise RuntimeError(
+            'Animation right VIEW_3D area (x >= 800) not found; '
+            'areas=' + repr([ageo(area) for area in screen.areas])
+        )
+
+    right_area = max(right_candidates, key=lambda area: area.x)
+
+    if middle_area == right_area:
+        raise RuntimeError(
+            'Animation middle and right area selection resolved to same area'
+        )
+
+    log(
+        'animation editor swap before:',
+        'middle=', ageo(middle_area),
+        'right=', ageo(right_area),
+    )
+
+    middle_area.type = 'VIEW_3D'
+
+    log(
+        'animation editor swap:',
+        'middle area at',
+        (middle_area.x, middle_area.y),
+        'changed to VIEW_3D',
+    )
+
+    # Re-resolve the right-side area after changing the middle area type.
+    right_candidates = [
+        area for area in win().screen.areas
+        if area.type == 'VIEW_3D' and area.x >= 800
+    ]
+
+    if not right_candidates:
+        raise RuntimeError(
+            'Animation right VIEW_3D area disappeared after middle type change'
+        )
+
+    right_area = max(right_candidates, key=lambda area: area.x)
+    right_area.type = 'PROPERTIES'
+
+    log(
+        'animation editor swap:',
+        'right area at',
+        (right_area.x, right_area.y),
+        'changed to PROPERTIES',
+    )
+
+    # Final geometry/type report and postconditions.
+    window = win()
+    screen = window.screen
+    after_geometry = [ageo(area) for area in screen.areas]
+    log('animation areas after repair:', after_geometry)
+
+    final_middle = [
+        area for area in screen.areas
+        if area.type == 'VIEW_3D'
+        and area.x > 0
+        and area.width > 400
+    ]
+
+    final_right = [
+        area for area in screen.areas
+        if area.type == 'PROPERTIES' and area.x >= 800
+    ]
+
+    if not final_middle:
+        raise RuntimeError(
+            'Animation middle VIEW_3D area not verified after swap; areas=' +
+            repr(after_geometry)
+        )
+
+    if not final_right:
+        raise RuntimeError(
+            'Animation right PROPERTIES area not verified after swap; areas=' +
+            repr(after_geometry)
+        )
+
+    log(
+        'animation editor types verified:',
+        'middle VIEW_3D=', [ageo(area) for area in final_middle],
+        'right PROPERTIES=', [ageo(area) for area in final_right],
+    )
 
 
 def save_outputs():
@@ -947,7 +1052,8 @@ def build_tick():
             )
 
         elif stage == 'fix_animation_outliner':
-            # Repair the inherited Animation layout in its own timer tick.
+            # Repair Animation's Outliner and middle/right editor types
+            # in its own timer callback after Animation is active.
             fix_animation_outliner()
             PHASE['name'] = 'save'
             return 0.5
