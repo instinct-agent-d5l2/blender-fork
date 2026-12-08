@@ -56,6 +56,7 @@ jobs:
         }
         Write-Host "state=$state exited=$($p.HasExited)"
         Copy-Item D:\tmp\fork\*.* out\ -ErrorAction SilentlyContinue
+        Copy-Item "$env:TEMP\blender.crash.txt" out\ -ErrorAction SilentlyContinue
         if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
         Get-ChildItem -Recurse fork-assets | Select-Object FullName, Length
     - uses: actions/upload-artifact@v4
