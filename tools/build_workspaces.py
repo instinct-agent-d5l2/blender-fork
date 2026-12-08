@@ -454,7 +454,7 @@ def fix_animation_outliner():
     Repair the inherited Animation layout in its own timer tick.
 
     Sets the left Outliner to UNIFIED, widens it to approximately 24% of
-    the window width, and corrects the middle/right editor types.
+    the window width, and corrects the middle/right editor types when needed.
     """
     window = win()
     screen = window.screen
@@ -584,76 +584,106 @@ def fix_animation_outliner():
             str(final_width) + ', target=' + str(target_width)
         )
 
-    # Correct the inherited middle/right editor types.
-    # These selection conditions match the reported Animation geometry.
-    middle_candidates = [
+    # Correct the middle/right editor types only when they are reversed.
+    middle_properties = [
         area for area in screen.areas
         if area.type == 'PROPERTIES'
         and area.x > 0
         and area.width > 400
     ]
 
-    if not middle_candidates:
-        raise RuntimeError(
-            'Animation middle PROPERTIES area (x > 0, width > 400) not found; '
-            'areas=' + repr([ageo(area) for area in screen.areas])
-        )
-
-    middle_area = max(middle_candidates, key=lambda area: area.width)
-
-    right_candidates = [
+    right_view3d = [
         area for area in screen.areas
         if area.type == 'VIEW_3D' and area.x >= 800
     ]
 
-    if not right_candidates:
-        raise RuntimeError(
-            'Animation right VIEW_3D area (x >= 800) not found; '
-            'areas=' + repr([ageo(area) for area in screen.areas])
+    if middle_properties and right_view3d:
+        middle_area = max(
+            middle_properties,
+            key=lambda area: area.width,
+        )
+        right_area = max(
+            right_view3d,
+            key=lambda area: area.x,
         )
 
-    right_area = max(right_candidates, key=lambda area: area.x)
+        if middle_area != right_area:
+            log(
+                'animation editor swap before:',
+                'middle=', ageo(middle_area),
+                'right=', ageo(right_area),
+            )
 
-    if middle_area == right_area:
-        raise RuntimeError(
-            'Animation middle and right area selection resolved to same area'
-        )
+            middle_area.type = 'VIEW_3D'
 
-    log(
-        'animation editor swap before:',
-        'middle=', ageo(middle_area),
-        'right=', ageo(right_area),
-    )
+            log(
+                'animation editor swap:',
+                'middle area at',
+                (middle_area.x, middle_area.y),
+                'changed to VIEW_3D',
+            )
 
-    middle_area.type = 'VIEW_3D'
+            # Re-resolve the right-side area after changing the middle area type.
+            right_candidates = [
+                area for area in win().screen.areas
+                if area.type == 'VIEW_3D' and area.x >= 800
+            ]
 
-    log(
-        'animation editor swap:',
-        'middle area at',
-        (middle_area.x, middle_area.y),
-        'changed to VIEW_3D',
-    )
+            if right_candidates:
+                right_area = max(
+                    right_candidates,
+                    key=lambda area: area.x,
+                )
+                right_area.type = 'PROPERTIES'
 
-    # Re-resolve the right-side area after changing the middle area type.
-    right_candidates = [
-        area for area in win().screen.areas
-        if area.type == 'VIEW_3D' and area.x >= 800
-    ]
+                log(
+                    'animation editor swap:',
+                    'right area at',
+                    (right_area.x, right_area.y),
+                    'changed to PROPERTIES',
+                )
+            else:
+                log(
+                    'animation editor swap could not re-resolve right VIEW_3D area; '
+                    'final layout verification will determine success',
+                    [ageo(area) for area in win().screen.areas],
+                )
+        else:
+            log(
+                'animation editor swap skipped: middle and right selections '
+                'resolved to the same area',
+                ageo(middle_area),
+            )
 
-    if not right_candidates:
-        raise RuntimeError(
-            'Animation right VIEW_3D area disappeared after middle type change'
-        )
+    else:
+        # The layout may already be correct. Check before deciding whether
+        # a swap is necessary; do not raise based on the reversed-layout
+        # candidates being absent.
+        current_middle = [
+            area for area in screen.areas
+            if area.type == 'VIEW_3D'
+            and area.x > 0
+            and area.width > 400
+        ]
 
-    right_area = max(right_candidates, key=lambda area: area.x)
-    right_area.type = 'PROPERTIES'
+        current_right = [
+            area for area in screen.areas
+            if area.type == 'PROPERTIES' and area.x >= 800
+        ]
 
-    log(
-        'animation editor swap:',
-        'right area at',
-        (right_area.x, right_area.y),
-        'changed to PROPERTIES',
-    )
+        if current_middle and current_right:
+            log(
+                'animation editor layout already correct; swap not needed:',
+                'middle VIEW_3D=', [ageo(area) for area in current_middle],
+                'right PROPERTIES=', [ageo(area) for area in current_right],
+            )
+        else:
+            log(
+                'animation editor layout is neither the reversed arrangement '
+                'nor the verified correct arrangement; leaving editor types '
+                'unchanged and checking final layout',
+                [ageo(area) for area in screen.areas],
+            )
 
     # Final geometry/type report and postconditions.
     window = win()
@@ -673,16 +703,13 @@ def fix_animation_outliner():
         if area.type == 'PROPERTIES' and area.x >= 800
     ]
 
-    if not final_middle:
+    if not final_middle or not final_right:
         raise RuntimeError(
-            'Animation middle VIEW_3D area not verified after swap; areas=' +
-            repr(after_geometry)
-        )
-
-    if not final_right:
-        raise RuntimeError(
-            'Animation right PROPERTIES area not verified after swap; areas=' +
-            repr(after_geometry)
+            'Animation final editor layout is not VIEW_3D wide middle and '
+            'PROPERTIES narrow right; '
+            'middle VIEW_3D=' + repr([ageo(area) for area in final_middle]) +
+            '; right PROPERTIES=' + repr([ageo(area) for area in final_right]) +
+            '; areas=' + repr(after_geometry)
         )
 
     log(
