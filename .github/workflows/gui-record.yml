@@ -6,6 +6,14 @@ name: GUI record of one script
         description: Run id holding the blender-fork-windows-portable artifact
         required: true
         default: '47946205815'
+      extra_args:
+        description: Extra blender arguments before --python
+        required: false
+        default: ''
+      click_xy:
+        description: Optional 'x,y' desktop pixel to left-click about 4 s into the clip
+        required: false
+        default: ''
       script:
         description: Script path in repo to launch with the GUI
         required: true
@@ -52,11 +60,22 @@ jobs:
         $env:GALLIUM_DRIVER = 'llvmpipe'
         $env:MESA_GL_VERSION_OVERRIDE = '4.5'
         $env:MESA_GLSL_VERSION_OVERRIDE = '450'
-        $p = Start-Process -FilePath "$env:BLENDER_DIR\blender.exe" -ArgumentList '--python', "$env:GITHUB_WORKSPACE\${{ inputs.script }}" -RedirectStandardOutput out\blender-out.txt -RedirectStandardError out\blender-err.txt -PassThru
+        $p = Start-Process -FilePath "$env:BLENDER_DIR\blender.exe" -ArgumentList (@('${{ inputs.extra_args }}'.Split(' ',[StringSplitOptions]::RemoveEmptyEntries)) + @('--python', "$env:GITHUB_WORKSPACE\${{ inputs.script }}")) -RedirectStandardOutput out\blender-out.txt -RedirectStandardError out\blender-err.txt -PassThru
         Start-Sleep -Seconds 6
         Write-Host "blender running: $(-not $p.HasExited)"
         ffmpeg -y -f gdigrab -framerate 10 -i desktop -frames:v 1 out\screen-check.png
         Start-Sleep -Seconds 2
+        if ('${{ inputs.click_xy }}' -ne '') {
+          $xy = '${{ inputs.click_xy }}'.Split(',')
+          Start-Job -ArgumentList $xy[0],$xy[1] -ScriptBlock {
+            param($x,$y)
+            Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,int e);'
+            Start-Sleep -Seconds 5
+            [W.U]::SetCursorPos([int]$x,[int]$y) | Out-Null
+            Start-Sleep -Milliseconds 400
+            [W.U]::mouse_event(2,0,0,0,0); Start-Sleep -Milliseconds 100; [W.U]::mouse_event(4,0,0,0,0)
+          } | Out-Null
+        }
         ffmpeg -y -f gdigrab -framerate 10 -t 18 -i desktop -vf "scale=1024:-2,fps=8" -c:v libx264 -preset slow -b:v 500k -maxrate 600k -bufsize 1200k -pix_fmt yuv420p -an -movflags +faststart out\blender-fork-test.mp4
         ffmpeg -y -ss 3 -i out\blender-fork-test.mp4 -frames:v 1 out\frame-3s.png
         ffmpeg -y -ss 12 -i out\blender-fork-test.mp4 -frames:v 1 out\frame-12s.png
