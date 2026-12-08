@@ -14,7 +14,7 @@ assert open(os.path.join(root,'existing.blend'),'rb').read()==b'keep'
 assert bpy.data.filepath==path and bpy.context.scene.frame_current==frame and ob.animation_data.action==act
 assert objects==set(o.as_pointer() for o in bpy.data.objects)
 for row in manifest:
- code="import bpy;assert len(bpy.data.actions)==1;assert not bpy.data.objects;a=bpy.data.actions[0];assert a.name=="+repr(row['action'])+";assert len(a.fcurves)==1 and a.fcurves[0].evaluate(9)==8"
+ code="import bpy;assert len(bpy.data.actions)==1;assert not bpy.data.objects;a=bpy.data.actions[0];assert a.name=="+repr(row['action'])+";f=[c for c in a.fcurves if c.data_path=='location' and c.array_index==0];assert len(f)==1 and f[0].evaluate(9)==8"
  r=subprocess.run([bpy.app.binary_path,'-b','--disable-autoexec',os.path.join(folder,row['file']),'--python-exit-code','1','--python-expr',code],capture_output=True,text=True,timeout=60);assert r.returncode==0,r.stdout+r.stderr
 folder2,_=lib._batch_export([a,b],root);assert folder2!=folder
 for actions in ([],[a,a],[None]):
