@@ -451,13 +451,93 @@ def build_cinematics_layout():
 
 def save_outputs():
     """Write startup.blend, workspace templates, and CI artifact copies."""
+    log('save_outputs: creating output directories')
+    os.makedirs(ASSET_DIR, exist_ok=True)
     os.makedirs(TEMPLATE_DIR, exist_ok=True)
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
 
+    log('save_outputs: saving user preferences')
     bpy.ops.wm.save_userpref()
-    bpy.ops.wm.save_homefile(filepath=STARTUP_BLEND)
+    log('save_outputs: user preferences save returned')
 
+    # save_homefile() has no filepath argument in Blender 4.2.
+    # It writes startup.blend into Blender's user CONFIG directory.
+    log('save_outputs: calling bpy.ops.wm.save_homefile()')
+    bpy.ops.wm.save_homefile()
+    log('save_outputs: save_homefile returned')
+
+    config_startup = bpy.utils.user_resource(
+        'CONFIG',
+        path='startup.blend',
+    )
+
+    log('save_outputs: resolved CONFIG startup path:', config_startup)
+
+    if config_startup and os.path.isfile(config_startup):
+        source_size = os.path.getsize(config_startup)
+        log(
+            'save_outputs: CONFIG startup exists:',
+            config_startup,
+            'size=',
+            source_size,
+            'bytes',
+        )
+
+        log(
+            'save_outputs: copying CONFIG startup to repository asset:',
+            STARTUP_BLEND,
+        )
+        shutil.copy2(config_startup, STARTUP_BLEND)
+
+        if not os.path.isfile(STARTUP_BLEND):
+            raise RuntimeError(
+                'Startup copy did not create destination: ' + STARTUP_BLEND
+            )
+
+        copied_size = os.path.getsize(STARTUP_BLEND)
+        log(
+            'save_outputs: repository startup copy verified:',
+            STARTUP_BLEND,
+            'size=',
+            copied_size,
+            'bytes',
+        )
+
+    else:
+        log(
+            'save_outputs: CONFIG startup file is missing:',
+            config_startup,
+        )
+        log(
+            'save_outputs: using fallback '
+            'bpy.ops.wm.save_as_mainfile(filepath=..., copy=True)',
+        )
+
+        bpy.ops.wm.save_as_mainfile(
+            filepath=STARTUP_BLEND,
+            copy=True,
+        )
+
+        log('save_outputs: save_as_mainfile fallback returned')
+
+        if not os.path.isfile(STARTUP_BLEND):
+            raise RuntimeError(
+                'Fallback save_as_mainfile did not create: ' + STARTUP_BLEND
+            )
+
+        fallback_size = os.path.getsize(STARTUP_BLEND)
+        log(
+            'save_outputs: fallback startup file verified:',
+            STARTUP_BLEND,
+            'size=',
+            fallback_size,
+            'bytes',
+        )
+
+    # Write the individual workspace templates.
     for workspace_name in ('Animation', 'Cinematics'):
+        log('save_outputs: locating workspace template:', workspace_name)
+
         workspace = bpy.data.workspaces.get(workspace_name)
 
         if workspace is None:
@@ -471,6 +551,13 @@ def save_outputs():
             workspace_name + '.blend',
         )
 
+        log(
+            'save_outputs: writing workspace template:',
+            workspace_name,
+            'to',
+            template_path,
+        )
+
         bpy.data.libraries.write(
             template_path,
             {workspace},
@@ -478,8 +565,21 @@ def save_outputs():
             compress=True,
         )
 
-        log('wrote template:', template_path)
+        if not os.path.isfile(template_path):
+            raise RuntimeError(
+                'Workspace template was not created: ' + template_path
+            )
 
+        template_size = os.path.getsize(template_path)
+        log(
+            'save_outputs: workspace template verified:',
+            template_path,
+            'size=',
+            template_size,
+            'bytes',
+        )
+
+    # Copy the completed assets into the CI artifact directory.
     artifact_asset_dir = os.path.join(
         ARTIFACT_DIR,
         'fork-assets',
@@ -490,22 +590,71 @@ def save_outputs():
         'layout-templates',
     )
 
+    log('save_outputs: creating artifact directories')
     os.makedirs(artifact_template_dir, exist_ok=True)
 
+    artifact_startup = os.path.join(
+        artifact_asset_dir,
+        'startup.blend',
+    )
+
+    log(
+        'save_outputs: copying startup asset to artifact:',
+        artifact_startup,
+    )
     shutil.copy2(
         STARTUP_BLEND,
-        os.path.join(artifact_asset_dir, 'startup.blend'),
+        artifact_startup,
+    )
+
+    if not os.path.isfile(artifact_startup):
+        raise RuntimeError(
+            'Artifact startup copy was not created: ' + artifact_startup
+        )
+
+    log(
+        'save_outputs: artifact startup copy verified:',
+        artifact_startup,
+        'size=',
+        os.path.getsize(artifact_startup),
+        'bytes',
     )
 
     for workspace_name in ('Animation', 'Cinematics'):
         filename = workspace_name + '.blend'
-
-        shutil.copy2(
-            os.path.join(TEMPLATE_DIR, filename),
-            os.path.join(artifact_template_dir, filename),
+        source_template = os.path.join(TEMPLATE_DIR, filename)
+        artifact_template = os.path.join(
+            artifact_template_dir,
+            filename,
         )
 
-    log('all startup and workspace files saved')
+        log(
+            'save_outputs: copying workspace template to artifact:',
+            source_template,
+            '->',
+            artifact_template,
+        )
+
+        shutil.copy2(
+            source_template,
+            artifact_template,
+        )
+
+        if not os.path.isfile(artifact_template):
+            raise RuntimeError(
+                'Artifact workspace template copy was not created: ' +
+                artifact_template
+            )
+
+        log(
+            'save_outputs: artifact template verified:',
+            artifact_template,
+            'size=',
+            os.path.getsize(artifact_template),
+            'bytes',
+        )
+
+    log('save_outputs: all startup and workspace files saved')
 
 
 def set_workspace_for_next_tick(workspace_name, next_phase):
