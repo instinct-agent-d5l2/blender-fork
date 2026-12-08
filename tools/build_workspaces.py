@@ -449,6 +449,144 @@ def build_cinematics_layout():
     log('cinematics built:', [ageo(area) for area in areas()])
 
 
+def fix_animation_outliner():
+    """
+    Repair the inherited Animation workspace's left Outliner.
+
+    This function is called in its own timer tick while Animation is active.
+    It sets UNIFIED mode and moves the Outliner/viewport boundary to 24%
+    of the available screen width.
+    """
+    window = win()
+    screen = window.screen
+
+    if screen is None:
+        raise RuntimeError('Animation window has no screen')
+
+    if window.workspace.name != 'Animation':
+        raise RuntimeError(
+            'Refusing to edit Animation layout while active workspace is ' +
+            window.workspace.name
+        )
+
+    before_geometry = [ageo(area) for area in screen.areas]
+    log('animation Outliner geometry before:', before_geometry)
+
+    candidates = [
+        area for area in screen.areas
+        if area.type == 'OUTLINER' and area.x == 0
+    ]
+
+    if not candidates:
+        raise RuntimeError(
+            'Animation has no left OUTLINER area at x == 0; areas=' +
+            repr(before_geometry)
+        )
+
+    if len(candidates) > 1:
+        log(
+            'multiple left Animation Outliners found; using widest candidate:',
+            len(candidates),
+        )
+
+    outliner = max(candidates, key=lambda area: area.width)
+
+    log(
+        'animation Outliner before settings:',
+        'x=', outliner.x,
+        'width=', outliner.width,
+        'display_mode=', outliner.spaces.active.display_mode,
+    )
+
+    outliner.spaces.active.display_mode = 'UNIFIED'
+
+    # Determine the screen width from the rightmost area boundary.
+    window_width = max(
+        area.x + area.width for area in screen.areas
+    )
+
+    target_width = int(round(window_width * LEFT_SPLIT_FACTOR))
+    delta = target_width - outliner.width
+
+    log(
+        'animation Outliner target:',
+        'window_width=', window_width,
+        'target_width=', target_width,
+        'current_width=', outliner.width,
+        'delta=', delta,
+        'display_mode=', outliner.spaces.active.display_mode,
+    )
+
+    if delta != 0:
+        edge_x = outliner.x + outliner.width
+        edge_y = outliner.y + outliner.height // 2
+
+        log(
+            'animation Outliner moving vertical edge:',
+            'x=', edge_x,
+            'y=', edge_y,
+            'delta=', delta,
+        )
+
+        with bpy.context.temp_override(
+            window=window,
+            screen=screen,
+            area=outliner,
+            region=wregion(outliner),
+        ):
+            bpy.ops.screen.area_move(
+                x=edge_x,
+                y=edge_y,
+                delta=delta,
+            )
+
+        log('animation Outliner area_move returned')
+    else:
+        log('animation Outliner already at target width; no area_move needed')
+
+    # Re-resolve after area_move; Blender may replace area data.
+    window = win()
+    screen = window.screen
+
+    after_geometry = [ageo(area) for area in screen.areas]
+    log('animation Outliner geometry after:', after_geometry)
+
+    updated = [
+        area for area in screen.areas
+        if area.type == 'OUTLINER' and area.x == 0
+    ]
+
+    if not updated:
+        raise RuntimeError(
+            'Animation left OUTLINER was not present after area_move; areas=' +
+            repr(after_geometry)
+        )
+
+    final_outliner = max(updated, key=lambda area: area.width)
+    final_mode = final_outliner.spaces.active.display_mode
+    final_width = final_outliner.width
+
+    log(
+        'animation Outliner final:',
+        'x=', final_outliner.x,
+        'width=', final_width,
+        'target_width=', target_width,
+        'display_mode=', final_mode,
+    )
+
+    if final_mode != 'UNIFIED':
+        raise RuntimeError(
+            'Animation Outliner display_mode is not UNIFIED: ' +
+            str(final_mode)
+        )
+
+    if abs(final_width - target_width) > 3:
+        raise RuntimeError(
+            'Animation Outliner width did not reach target: actual=' +
+            str(final_width) + ', target=' + str(target_width)
+        )
+
+
 def save_outputs():
     """Write startup.blend, workspace templates, and CI artifact copies."""
     log('save_outputs: creating output directories')
@@ -460,7 +598,7 @@ def save_outputs():
     bpy.ops.wm.save_userpref()
     log('save_outputs: user preferences save returned')
 
-    # save_homefile() has no filepath argument in Blender 4.2.
+    # Blender 4.2 save_homefile() has no filepath argument.
     # It writes startup.blend into Blender's user CONFIG directory.
     log('save_outputs: calling bpy.ops.wm.save_homefile()')
     bpy.ops.wm.save_homefile()
@@ -494,12 +632,11 @@ def save_outputs():
                 'Startup copy did not create destination: ' + STARTUP_BLEND
             )
 
-        copied_size = os.path.getsize(STARTUP_BLEND)
         log(
             'save_outputs: repository startup copy verified:',
             STARTUP_BLEND,
             'size=',
-            copied_size,
+            os.path.getsize(STARTUP_BLEND),
             'bytes',
         )
 
@@ -509,8 +646,8 @@ def save_outputs():
             config_startup,
         )
         log(
-            'save_outputs: using fallback '
-            'bpy.ops.wm.save_as_mainfile(filepath=..., copy=True)',
+            'save_outputs: using fallback save_as_mainfile with copy=True:',
+            STARTUP_BLEND,
         )
 
         bpy.ops.wm.save_as_mainfile(
@@ -525,16 +662,14 @@ def save_outputs():
                 'Fallback save_as_mainfile did not create: ' + STARTUP_BLEND
             )
 
-        fallback_size = os.path.getsize(STARTUP_BLEND)
         log(
             'save_outputs: fallback startup file verified:',
             STARTUP_BLEND,
             'size=',
-            fallback_size,
+            os.path.getsize(STARTUP_BLEND),
             'bytes',
         )
 
-    # Write the individual workspace templates.
     for workspace_name in ('Animation', 'Cinematics'):
         log('save_outputs: locating workspace template:', workspace_name)
 
@@ -570,16 +705,14 @@ def save_outputs():
                 'Workspace template was not created: ' + template_path
             )
 
-        template_size = os.path.getsize(template_path)
         log(
             'save_outputs: workspace template verified:',
             template_path,
             'size=',
-            template_size,
+            os.path.getsize(template_path),
             'bytes',
         )
 
-    # Copy the completed assets into the CI artifact directory.
     artifact_asset_dir = os.path.join(
         ARTIFACT_DIR,
         'fork-assets',
@@ -602,10 +735,8 @@ def save_outputs():
         'save_outputs: copying startup asset to artifact:',
         artifact_startup,
     )
-    shutil.copy2(
-        STARTUP_BLEND,
-        artifact_startup,
-    )
+
+    shutil.copy2(STARTUP_BLEND, artifact_startup)
 
     if not os.path.isfile(artifact_startup):
         raise RuntimeError(
@@ -812,8 +943,14 @@ def build_tick():
         elif stage == 'verify_final_animation':
             return verify_after_switch(
                 'Animation',
-                'save',
+                'fix_animation_outliner',
             )
+
+        elif stage == 'fix_animation_outliner':
+            # Repair the inherited Animation layout in its own timer tick.
+            fix_animation_outliner()
+            PHASE['name'] = 'save'
+            return 0.5
 
         elif stage == 'save':
             log_windows('before save')
